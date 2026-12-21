@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+from unittest import mock
 
 from strata_control import autotune, tune_knobs
 from strata_control.tune_session import StartFailed
@@ -471,6 +472,54 @@ class TunerTest(unittest.TestCase):
         m = autotune.metric({"decode_tok_s": 100.0, "pp_tok_s": 400.0}, "coding")
         self.assertAlmostEqual(m, 200.0)
         self.assertEqual(autotune.metric({"decode_tok_s": 100.0, "pp_tok_s": 400.0}, "chat"), 100.0)
+
+    def _noisy_run(self, speeds, *, budget=3600, candidate=47.7):
+        # One speed per engine start, including all five decodes on that start.
+        values = iter(speeds)
+        speed = None
+
+        def start(args, env):
+            nonlocal speed
+            speed = next(values) if args == BASE else candidate
+            if isinstance(speed, StartFailed):
+                return speed
+
+        opts = autotune.Options(mode="thorough", budget_s=budget, per_request=False)
+        plans, _ = tune_knobs.plan_arms(make_ctx(), mode="thorough")
+        with mock.patch.object(autotune, "plan_candidates", return_value=(plans[:1], [])):
+            _, _, result = run_tuner(lambda *args: speed, opts=opts, session_kw={"fail": start, "noise": 0.0})
+        return result
+
+    def test_one_baseline_outlier_gets_one_retry_without_changing_the_win_gate(self):
+        original = [45.3, 49.2, 44.5, 44.1]
+        result = self._noisy_run(original + [44.7])
+        self.assertEqual(result.outcome, "default_confirmed", result.notes)
+        self.assertEqual(result.noise["base_runs"], original)
+        self.assertEqual(result.noise["outlier_tok_s"], 49.2)
+        self.assertTrue(result.noise["recovered"])
+        self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
+        self.assertEqual(sum(t["label"] == "noise retry baseline" for t in result.trials), 1)
+        self.assertEqual(result.arms[0]["pairs"], 3)
+        self.assertEqual(result.noise["threshold_pct"], 17.2)
+
+    def test_noise_retry_cannot_hide_drift_more_outliers_or_failure(self):
+        for speeds in ([49.0, 45.0, 44.0, 44.0, 45.0], [45.3, 49.2, 48.5, 44.1, 44.7],
+                       [45.3, 49.2, 44.5, 44.1, 50.0], [45.3, 49.2, 44.5, 44.1, StartFailed("OOM", "out of memory")]):
+            with self.subTest(speeds=speeds):
+                result = self._noisy_run(speeds)
+                self.assertEqual(result.outcome, "inconclusive")
+                self.assertEqual(result.reason_code, "noisy")
+                self.assertFalse(result.noise.get("recovered"))
+                self.assertIn("retry_status", result.noise)
+
+    def test_no_retry_without_time_or_when_a_setting_won(self):
+        speeds = [45.3, 49.2, 44.5, 44.1]
+        limited = self._noisy_run(speeds, budget=650)
+        self.assertEqual(limited.reason_code, "noisy")
+        self.assertNotIn("retry_status", limited.noise)
+        winner = self._noisy_run(speeds + [45.0] * 5, candidate=65.0)
+        self.assertEqual(winner.outcome, "improved")
+        self.assertNotIn("retry_status", winner.noise)
 
 
 class DecisionRulesTest(unittest.TestCase):
