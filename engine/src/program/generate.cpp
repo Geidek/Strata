@@ -1667,6 +1667,10 @@ void usage() {
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
                  "                       the largest chunk up to 8192 whose buffers the expert cache can lend;\n"
                  "                       auto:16384 / auto:32768 (or STRATA_PREFILL_AUTO_MAX) allow bigger ones\n"
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                 "                       STRATA_PREFILL_RAM_BACKED=1 lets Qwen4 GGUF serve reduce a fixed chunk to\n"
+                 "                       fit the RAM copies of borrowed GPU slots (one GPU, minimum 2048 tokens)\n"
+#endif
                  "  --prefill-pipe R     opt-in, a layer split: prompt chunks sized so the stages read at once - R is\n"
                  "                       this PC's b/a in tokens (setup's --calibrate measures it); 1 only evens out\n"
                  "                       the buffers' chunk count (STRATA_PREFILL_EQUAL's rule); 0 off (default; or\n"
@@ -14476,7 +14480,6 @@ int main(int argc, char** argv) {
         sc.fused_at_chunk = strata::prefill::Prefill::tail_matters(chunk, srcp != nullptr);
         return sc;
     };
-    int64_t region_chunk = 0;   // the chunk the RAM copy's lend region was sized for (the warning below names it)
     int64_t region_today = 0, region_today_k = 0;   // today's chunk and its start-up loan, which the scan keeps when the RAM holds less
 #endif
     // #6583: arm the serve CPU prefill share BEFORE sizing plan_lend / stage_lend_regions so bytes_needed() sees
@@ -14527,6 +14530,7 @@ int main(int argc, char** argv) {
     }
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
+        int64_t region_chunk = 0;   // plan_lend may already have reduced a fixed request to fit the GPU
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
             int64_t chunk = o.prefill_chunk;
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
@@ -14547,6 +14551,7 @@ int main(int argc, char** argv) {
             }
 #else
             const int64_t k = plan_lend(chunk);
+            region_chunk = chunk;
 #endif
             if (k > 0) lend_from = xcache.slots() - k;
         }
@@ -14738,16 +14743,35 @@ int main(int argc, char** argv) {
         }
         // #669 / #765: a big chunk lends many cache slots to the prompt path, and each lent slot's expert is read back
         // from the SSD whenever the RAM could not keep its copy (31 GB: auto:32768 read prompts ~3x slower than auto).
-        // Said, never capped: --prefill is the user's, and with the RAM for them it is the faster one (+21-35%).
+        // A fixed --prefill stays the user's choice unless they opt in to fitting the RAM copies below.
         // #1683: with a RAM budget the lend region is kept after the ranked experts, as far as the budget reaches, so
         // the advice there is a larger budget, not a smaller chunk (the budget used to keep none of it whatever the chunk)
+        int64_t warn_chunk = region_chunk, warn_k = xcache.slots() - lend_from;
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
         // the loan the prompt path will really take: the region's chunk, or today's when the RAM keeps less than the region
         // of a tail-0 chunk (the serve scan's guard then keeps today's chunk; fit_out_rule.hpp region_holds)
-        int64_t warn_chunk = region_chunk, warn_k = xcache.slots() - lend_from;
         if (region_chunk != region_today && src.resident_lent_slots() < warn_k) { warn_chunk = region_today; warn_k = region_today_k; }
-#else
-        const int64_t warn_chunk = o.prefill_chunk, warn_k = xcache.slots() - lend_from;
+#endif
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+        // Keep the original expert placement. The budget holds a contiguous suffix of the GPU cache,
+        // exactly the slots that serve will borrow first. Automatic chunks have their own host planner.
+        if (const char* v = std::getenv("STRATA_PREFILL_RAM_BACKED");
+            v && v[0] == '1' && v[1] == '\0' && o.serve && !o.prefill_auto && !o.native_preset.empty() &&
+            !multi_gpu && stages.empty() && !remote_caches && o.peer_device < 0 && o.batch <= 0 &&
+            !o.prefill_head_alias && !o.vram_elastic && resident_ok && src.complement_ready() &&
+            lend_from >= 0 && warn_k > src.resident_lent_slots()) {
+            const int64_t backed = src.resident_lent_slots();
+            const int64_t chosen = strata::prefill::loan_rules::backed_chunk(warn_chunk, backed, lend_slots);
+            if (chosen < warn_chunk) {
+                const int64_t need = lend_slots(chosen);
+                std::fprintf(stderr, "strata serve: RAM-backed prefill: %lld -> %lld tokens, %lld -> %lld borrowed "
+                                     "slots, %lld backed by RAM\n",
+                             (long long) warn_chunk, (long long) chosen, (long long) warn_k,
+                             (long long) need, (long long) backed);
+                o.prefill_chunk = warn_chunk = chosen;
+                warn_k = need;
+            }
+        }
 #endif
         if (resident_ok && lend_from >= 0 && (o.prefill_chunk > 8192 || o.resident_budget > 0) && warn_k > 0 &&
             src.resident_lent_slots() < warn_k)

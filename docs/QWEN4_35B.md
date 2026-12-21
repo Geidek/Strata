@@ -75,6 +75,24 @@ file that holds `per_layer_token_embd.weight`), not shard 1.
 
 The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
 
+### Fitting the prompt workspace to expert copies in RAM
+
+On Windows, the Qwen4 GGUF server can temporarily borrow GPU expert slots for prompt processing. When
+only part of the borrowed range has copies in RAM, the engine can read the remaining experts from the
+model file. This can happen even when the decode counters report zero file reads.
+
+With the CUDA build of this fork, add `--set STRATA_PREFILL_RAM_BACKED=1` to an existing `strata launch`
+command with a fixed prompt chunk such as `--set prefill=4096`. The server uses the number of GPU slots
+that actually have RAM copies after placement. If the original loan is too large, it tries smaller
+chunks in steps of 256 tokens down to 2048. It takes the largest size whose entire loan fits. If none
+fits, it leaves the original chunk in place. Look for `RAM-backed prefill` in the startup log to see
+the change. The context length, RAM reserve and expert ranking stay the same.
+
+This option is off by default. It targets one GPU and a single request at a time. Automatic prompt
+sizing, batch mode, elastic VRAM and output-head borrowing keep their existing behaviour. Smaller chunks
+can require more passes or change how work is shared with the CPU, so compare prompt throughput and time
+to first token on fresh prompts before keeping the option. Answers may differ slightly.
+
 ## 4. Measured
 
 3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.

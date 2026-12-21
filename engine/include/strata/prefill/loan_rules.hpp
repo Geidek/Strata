@@ -17,6 +17,20 @@
 
 namespace strata::prefill::loan_rules {
 
+/// A fixed chunk can displace more experts than the Windows RAM copy backs. Use the same 256-token
+/// grid as request_chunk. Crossing the CPU-share threshold changes the buffer layout, so price each
+/// candidate independently. Keep the original cap if only very small chunks could avoid file reads.
+template<class Slots>
+inline int64_t backed_chunk(int64_t cap, int64_t backed, Slots slots_for) {
+    constexpr int64_t minimum = 2048;
+    if (cap <= minimum || backed <= 0 || slots_for(cap) <= backed) return cap;
+    for (int64_t c = ((cap - 1) / 256) * 256; c >= minimum; c -= 256) {
+        const int64_t need = slots_for(c);
+        if (need > 0 && need <= backed) return c;
+    }
+    return cap;
+}
+
 /// `tokens`: the piece's real token count; `chunk`: the chunk the caller chose (rounded up to 256, at most the
 /// configured chunk); `floor`: stream_all_min(), the token count from which the streamed walk is taken.  A piece
 /// below the floor whose rounded chunk reaches it gets floor - 1; anything else keeps `chunk`.
