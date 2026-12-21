@@ -124,6 +124,8 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(set(out["prompts"]), {"4K", "16K"})
         for v in out["prompts"].values():
             self.assertEqual(v["prompt_tps"]["n"], 3)
+            self.assertEqual(v["generated_tokens"], {"median": 12.0, "min": 12.0, "max": 12.0, "n": 3})
+            self.assertEqual(v["decode_tps"], {"median": 60.0, "min": 60.0, "max": 60.0, "n": 3})
             self.assertLess(v["reused_tokens"]["median"], v["prompt_tokens"]["median"] / 100)   # a fresh tag at the start: next to nothing reused
         p4, p16 = (out["prompts"][k]["prompt_tokens"]["median"] for k in ("4K", "16K"))
         self.assertAlmostEqual(p16 / p4, 4, delta=0.6)                      # the sizes are calibrated, not guessed
@@ -164,6 +166,89 @@ class SuiteTests(unittest.TestCase):
         self.assertTrue(out["failures"])
         self.assertTrue(all("HTTP 500" in f["error"] for f in out["failures"]))
         self.assertIsNone(out["chat"]["decode_tps"])
+
+    def test_long_prompt_reports_actual_generation_and_decode(self):
+        s = self.suite(ctx=65536, runs=1, want_long=True)
+        out = s.run()
+        self.assertEqual(out["prompts"]["32K"]["generated_tokens"]["n"], 1)
+        self.assertEqual(out["prompts"]["32K"]["decode_tps"]["median"], 60.0)
+
+
+class PromptDecodeTests(unittest.TestCase):
+    """Decode aggregation stays honest when a response has no usable rate."""
+
+    @staticmethod
+    def reply(gen=12, tps=60.0, first=0.5, total=2.0, timings=True, err=None):
+        return {"first": None if err else first, "total": total, "text": "", "err": err, "pieces": 0,
+                "usage": None if err else {"prompt_tokens": 4096, "completion_tokens": gen},
+                "timings": None if err or not timings else
+                {"prompt_n": 4096, "prompt_ms": 100.0, "prompt_per_second": 100.0,
+                 "predicted_n": gen, "predicted_ms": 200.0, "predicted_per_second": tps}}
+
+    def test_run_prompt_aggregates_generated_tokens_and_decode(self):
+        with mock.patch.object(B, "chat", side_effect=[self.reply(), self.reply(), self.reply()]):
+            s = B.Suite("http://127.0.0.1:1", "", 32768, 3, False, log=lambda *a: None)
+            s.run_prompt(4096, "4K")
+        p = s.out["prompts"]["4K"]
+        self.assertEqual(p["generated_tokens"], {"median": 12.0, "min": 12.0, "max": 12.0, "n": 3})
+        self.assertEqual(p["decode_tps"]["n"], 3)
+        self.assertEqual(p["decode_tps"]["median"], 60.0)
+        m = B.summary_metrics(s.out)
+        self.assertEqual(m["4K generated tokens"]["median"], 12.0)
+        self.assertEqual(m["4K decode tok/s"]["median"], 60.0)
+        row = next(line for line in B.results_table(s.out) if "4K prompt" in line)
+        self.assertIn("60.0", row)
+        self.assertNotIn("cap", row)
+
+    def test_failed_missing_and_single_token_samples(self):
+        calls = [self.reply(), self.reply(gen=1, tps=999.0), self.reply(timings=False),
+                 self.reply(timings=False, total=0.5), self.reply(err="HTTP 500 b'boom'")]
+        with mock.patch.object(B, "chat", side_effect=calls):
+            s = B.Suite("http://127.0.0.1:1", "", 32768, 5, False, log=lambda *a: None)
+            s.run_prompt(4096, "4K")
+        p = s.out["prompts"]["4K"]
+        self.assertEqual((p["generated_tokens"]["n"], p["generated_tokens"]["min"], p["generated_tokens"]["max"]), (4, 1.0, 12.0))
+        self.assertEqual(p["decode_tps"]["n"], 2)                      # engine rate + client fallback; one token is excluded
+        self.assertEqual(p["decode_tps"]["median"], 33.65)
+        self.assertEqual(B.digest(self.reply(timings=False))["decode_tps_source"], "client")
+        self.assertIsNone(B.digest(self.reply(timings=False, total=0.5))["decode_tps"])
+        self.assertEqual(len(s.out["failures"]), 1)
+        row = next(line for line in B.results_table(s.out) if "4K prompt" in line)
+        self.assertIn("n=2", row)
+
+    def test_old_reports_keep_rendering_and_compare_stays_safe(self):
+        old = {"machine": {"gpu": ["GTX 1080"]},
+               "results": {"chat": {}, "prompts": {"4K": {
+                   "prompt_tps": {"median": 100.0, "min": 90.0, "max": 110.0, "n": 3},
+                   "ttft_s": {"median": 1.0, "min": 0.9, "max": 1.1, "n": 3},
+                   "prompt_tokens": {"median": 4096.0, "min": 4000.0, "max": 4100.0, "n": 3},
+                   "reused_tokens": {"median": 0.0, "min": 0.0, "max": 0.0, "n": 3}}},
+                   "agent": {}, "clients": {}}}
+        row = next(line for line in B.results_table(old["results"]) if "4K prompt" in line)
+        self.assertIn(f"{B.LONG_MAX_TOKENS} cap", row)
+        self.assertIsNone(B.summary_metrics(old["results"])["4K decode tok/s"])
+        diff = B.compare_table(old, old)
+        self.assertIn("4K prompt tok/s", diff)
+        self.assertNotIn("differences:", diff)
+
+    def test_compare_shows_changed_cpu_and_engine_info(self):
+        base = {"machine": {"gpu": ["GTX 1080"], "cpu": "Ryzen 5 2600",
+                            "engine_info": {"kv": "q8_0", "pool_workers": 4, "mtp_max": 0, "arena_mib": 8000,
+                                            "expert_cache_mib": 4000, "prefill_cap": 4096}},
+                "results": {"chat": {}, "prompts": {}, "agent": {}, "clients": {}}}
+        other = json.loads(json.dumps(base))
+        other["machine"]["cpu"] = "Ryzen 7 5800X3D"
+        other["machine"]["engine_info"].update(kv="q4_0", pool_workers=8, expert_slots=240, arena_mib=9000,
+                                                  expert_cache_mib=5000, prefill_cap=8192, mtp_max=0)
+        diff = B.compare_table(base, other)
+        self.assertIn("CPU: Ryzen 5 2600 -> Ryzen 7 5800X3D", diff)
+        self.assertIn("kv: q8_0 -> q4_0", diff)
+        self.assertIn("pool_workers: 4 -> 8", diff)
+        self.assertIn("expert_slots: None -> 240", diff)
+        self.assertIn("expert_cache_mib: 4000 -> 5000", diff)
+        self.assertIn("arena_mib: 8000 -> 9000", diff)
+        self.assertIn("prefill_cap: 4096 -> 8192", diff)
+        self.assertNotIn("mtp_max", diff)
 
 
 class RedactionTests(unittest.TestCase):
