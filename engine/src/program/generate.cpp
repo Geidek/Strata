@@ -1788,6 +1788,10 @@ void usage() {
                  "                       the hottest experts are kept in a RAM copy that leaves max(W, 8 GiB on Windows /\n"
                  "                       4 GiB elsewhere) free and the rest are read from the files.  0 = the arena whenever\n"
                  "                       it fits.  STRATA_RESIDENT_HEADROOM_GIB, when set, decides the headroom instead.\n"
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                 "                       STRATA_DYNAMIC_RAM_RESERVE=1 sizes the automatic Qwen4 GGUF RAM copy at startup\n"
+                 "                       on one GPU (4 to 8 GiB reserve). A fixed resident reserve or --ram-keep-gib wins.\n"
+#endif
                  "  --adapt-min-gain F  the adaptive tier swaps an expert in only when its decayed routing count beats\n"
                  "                       the one it replaces by more than F (default 1.5; higher = fewer, surer swaps)\n"
                  "  --adapt-async 0|1    --serve with the resident RAM mode or the arena (one GPU): the adaptive\n"
@@ -10458,6 +10462,15 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
+    bool dynamic_reserve = false;
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    // The full arena, explicit RAM modes, multi-GPU and operator memory caps retain their own sizing rules.
+    dynamic_reserve = !multi_gpu && !remote_caches && o.peer_device < 0 && !o.native_preset.empty() &&
+                      !strata::core::memory_limit_bytes() &&
+                      strata::core::dynamic_reserve_requested(std::getenv("STRATA_DYNAMIC_RAM_RESERVE"),
+                          std::getenv("STRATA_RESIDENT_HEADROOM_GIB"), ram_keep_by_flag,
+                          std::getenv("STRATA_RAM_KEEP_GIB"), std::getenv("STRATA_AUTO_RAM_KEEP_GIB"));
+#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if ((kWindowsHost || strata::core::halo_q4_requested()) && !o.mmap_experts && !multi_gpu && !profile.empty() &&   // Linux HIP: only for the Strix Halo switch (it was Windows-only)
         (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
@@ -10774,7 +10787,10 @@ int main(int argc, char** argv) {
         arena_src.notices_on_stdout = o.serve;   // #5327: the RAM notices also on stdout in --serve mode only
         arena_src.ram_keep_bytes = o.ram_keep;
         arena_src.hard_limit_headroom_bytes = ram_fallback_headroom;
-        if (o.ram_keep > 0)
+        if (o.ram_keep > 0 && dynamic_reserve)
+            std::fprintf(stderr, "strata generate: keeping %.2f GiB for the full arena check. The automatic RAM copy "
+                                 "will check its reserve after GPU placement.\n", (double) o.ram_keep / 1073741824.0);
+        else if (o.ram_keep > 0)
             std::fprintf(stderr, "strata generate: --ram-keep-gib %.2f: the expert arena is used only if %.2f GiB of RAM stay available after it; "
                                  "otherwise the RAM copy of the hottest experts leaves %.2f GiB free (the larger of that and the %.0f GiB safety headroom, "
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
@@ -14697,7 +14713,7 @@ int main(int argc, char** argv) {
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
-                                                    o.resident_headroom, o.resident_budget, &rank_all);
+                                                    o.resident_headroom, o.resident_budget, &rank_all, dynamic_reserve);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
         if (uma_cap_applied && resident_ok && src.resident_bytes() + (16ull << 20) >= uma_cap) {

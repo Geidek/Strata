@@ -2258,6 +2258,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_AUTO_RAM_KEEP_GIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10472,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/qwen4_kind.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/serve/qwen4_kind.py",
+     "line": 618,
+     "value": "str(keep)"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "program",
+   "note": "Private child-process marker for the Windows launcher's automatic arena floor. Never set in a preset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_AUX_CPUS",
    "backends": [
     "cuda-hip",
@@ -9973,6 +10009,44 @@
    "status": "research",
    "owner": "sycl/program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DYNAMIC_RAM_RESERVE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10470,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/qwen4_kind.py",
+    "terminal/strata_control/presets.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [
+    {
+     "file": "terminal/serve/qwen4_kind.py",
+     "line": 617
+    }
+   ],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:80"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Windows Qwen4 GGUF on one CUDA GPU. Set to 1 to size the automatic RAM copy after GPU placement.",
    "retire_after": "",
    "retired_in": ""
   },

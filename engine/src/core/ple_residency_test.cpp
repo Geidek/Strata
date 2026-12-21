@@ -213,6 +213,53 @@ int main() {
         check(verdict(54ull * GiB, 8 * GiB, head4, true) == ArenaRamVerdict::FallBack, "54 GiB limit, 8 GiB to keep: the copy");
         check(verdict(std::numeric_limits<uint64_t>::max(), 0, head4, true) == ArenaRamVerdict::Load, "no limit: the arena");
     }
+    // Dynamic resident headroom: preserve 8 GiB unless the complete non-GPU expert complement is reachable. When it
+    // is, reserve the largest 4-8 GiB value that leaves room for prompt loan copies and a 256 MiB margin.
+    {
+        check(dynamic_reserve_requested("1", nullptr, false), "explicit opt-in");
+        for (const char* off : {"", "0", "10", "auto"})
+            check(!dynamic_reserve_requested(off, nullptr, false), "only 1 enables the dynamic reserve");
+        check(!dynamic_reserve_requested(nullptr, nullptr, false), "no opt-in keeps the default");
+        check(!dynamic_reserve_requested("1", "4", false), "fixed 4 GiB wins");
+        check(!dynamic_reserve_requested("1", "8", false), "explicit 8 GiB is distinct from the default");
+        check(!dynamic_reserve_requested("1", nullptr, true), "manual RAM keep flag wins");
+        check(!dynamic_reserve_requested("1", nullptr, false, "6"), "explicit environment floor wins");
+        check(!dynamic_reserve_requested("1", nullptr, false, "6", "7"), "changed environment floor wins");
+        check(dynamic_reserve_requested("1", nullptr, false, "7", "7"), "launcher default only protects the arena");
+        const uint64_t current = 8 * GiB, floor = 4 * GiB, margin = GiB / 4;
+        const uint64_t available = (uint64_t) (19.2 * (double) GiB);
+        const uint64_t complement = (uint64_t) (14.17 * (double) GiB);
+        const uint64_t lend = (uint64_t) (1.4 * (double) GiB);
+        check(dynamic_resident_headroom(current, available, complement, lend) == floor,
+              "19.2 GiB available, 14.17 GiB complement and 1.4 GiB loan copies: use the 4 GiB floor");
+        check(dynamic_resident_headroom(current, 20ull * GiB + margin, 12ull * GiB, 1ull * GiB) == 7ull * GiB,
+              "exact intermediate reserve after complement, loan copies and margin");
+        check(dynamic_resident_headroom(current, 32ull * GiB, 14ull * GiB, 1ull * GiB) == current,
+              "ample room keeps the 8 GiB ceiling");
+        check(dynamic_resident_headroom(6ull * GiB, 32ull * GiB, 14ull * GiB, 1ull * GiB) == 6ull * GiB,
+              "a non-default current reserve is unchanged");
+        check(dynamic_resident_headroom(current, 32ull * GiB, 0, 0) == current,
+              "zero complement is unknown and keeps the current reserve");
+        check(dynamic_resident_headroom(current, 0, 1ull * GiB, 0) == current, "zero available memory keeps the current reserve");
+        check(dynamic_resident_headroom(current, 12ull * GiB + floor + margin - 1, 12ull * GiB, 0) == current,
+              "one byte below the complement plus floor and margin is unreachable");
+        check(dynamic_resident_headroom(current, 12ull * GiB + floor + margin, 12ull * GiB, 0) == floor,
+              "exact complement plus floor and margin reaches the 4 GiB boundary");
+        check(dynamic_resident_headroom(current, 12ull * GiB + floor + margin + 1ull * GiB - 1, 12ull * GiB, 1ull * GiB) == floor,
+              "a partially fitting loan still uses the 4 GiB floor");
+        check(dynamic_resident_headroom(current, 12ull * GiB + current + margin + 1ull * GiB, 12ull * GiB, 1ull * GiB) == current,
+              "exact 8 GiB reserve boundary is included");
+        check(dynamic_resident_headroom(current, 12ull * GiB + current + margin + 1ull * GiB - 1, 12ull * GiB, 1ull * GiB) == current - 1,
+              "one byte below the ceiling returns the exact fitting reserve");
+
+        const uint64_t max = std::numeric_limits<uint64_t>::max();
+        check(dynamic_resident_headroom(current, max, max - 10ull * GiB, max) == floor,
+              "saturated availability and loan sizes do not overflow");
+        check(dynamic_resident_headroom(current, max, max - current - margin, 0) == current,
+              "saturated availability with an exact 8 GiB reserve does not overflow");
+        check(dynamic_resident_headroom(current, max, max, 0) == current,
+              "a saturated complement fails the floor check without overflow");
+    }
     std::printf("ple_residency_test: %d checks passed\n", checks);
     return 0;
 }

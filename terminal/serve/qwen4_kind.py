@@ -604,6 +604,8 @@ def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None
     """`env` with STRATA_RAM_KEEP_GIB for a Windows start of the GGUF build that has none (the engine loads its pinned expert arena only if that much RAM stays free after it, else it keeps the hottest
     experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is."""
     from strata_control import qwen4_family
+    # Private child-process marker. Never treat a preset or shell value as a launcher default.
+    env.pop("STRATA_AUTO_RAM_KEEP_GIB", None)
     if qwen4_family.RAM_KEEP_ENV in env:
         return env
     keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
@@ -612,6 +614,8 @@ def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None
     if announce:
         print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
     env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    if env.get("STRATA_DYNAMIC_RAM_RESERVE") == "1":
+        env["STRATA_AUTO_RAM_KEEP_GIB"] = str(keep)
     return env
 
 
