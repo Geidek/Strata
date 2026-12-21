@@ -62446,6 +62446,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PREFILL_RAM_BACKED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14758,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:84"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "On Windows with one CUDA GPU, let Qwen4 GGUF serve reduce a fixed prompt chunk to fit the borrowed slots backed by RAM.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PREFILL_RAM_RESERVE_MIB",
    "backends": [
     "cuda-hip"
