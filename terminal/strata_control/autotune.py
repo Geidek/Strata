@@ -248,6 +248,42 @@ class Tuner:
     def _avg_run(self) -> float:
         return statistics.mean(self.run_times) if self.run_times else 150.0
 
+    def _retry_noisy_baseline(self, spec: RequestSet, values: list[float]) -> bool:
+        """Check one possible outlier only after the comparison found no winner.
+
+        Keep the original pairs, spread and win threshold intact. The first
+        baseline anchors the comparison and the new measurement must agree.
+        """
+        if self.storm or len(values) < 3 or not all(math.isfinite(x) and x > 0 for x in values):
+            return False
+        self._check_cancel()
+        if self._over_budget(reserve_s=self._avg_run()):
+            self.result.notes.append("not enough time remained to recheck the baseline")
+            return False
+
+        self.planned_runs += 1
+        self._say("retry", "The speeds varied widely. Measuring your current settings once more.")
+        # _run rechecks free memory and competing work under the engine lock.
+        base = self._run(self.base_args, {}, spec, "noise retry baseline")
+        self._check_cancel()
+        retry = metric(base, self.o.use) if base.status == "PASS" else None
+        noise = self.result.noise
+        noise["retry_status"] = base.status
+        if not retry or not math.isfinite(retry) or retry <= 0:
+            return False
+        noise["retry_tok_s"] = round(retry, 2)
+        self.speeds.append({"label": "base retry", "tok_s": round(retry, 1)})
+        if abs(retry / values[0] - 1.0) > 0.03:
+            return False
+        for i in range(1, len(values)):
+            stable = values[:i] + values[i + 1:] + [retry]
+            spread = max(stable) / min(stable) - 1.0
+            if spread <= STAGE_GAP_NOISY:
+                noise.update(recovered=True, outlier_index=i, outlier_tok_s=round(values[i], 2),
+                             stable_spread=round(spread, 4))
+                return True
+        return False
+
     # ---- guards
     def _wait_for_quiet(self) -> None:
         """Pause while another engine runs or the CPU is busy with something else (6.5, 6.7 rule 5)."""
@@ -642,7 +678,10 @@ class Tuner:
         if r.outcome != "inconclusive":
             if chosen_args or chosen_env or per_request_chosen:
                 r.outcome = "improved"
-            elif r.noise["noisy"] and (spread > 2 * STAGE_GAP_NOISY):
+            elif spread > 2 * STAGE_GAP_NOISY and not (
+                    end_base is not None and end_base.status == "PASS"
+                    and any((a.status == "tested" and a.pairs >= per_arm) or (a.status == "dropped" and a.pairs) for a in arms)
+                    and self._retry_noisy_baseline(spec, mb)):
                 r.outcome = "inconclusive"
                 r.reason_code = "noisy"
                 r.message = "The PC was too noisy to tell settings apart, so nothing was changed. Try again when it is idle."
@@ -660,7 +699,9 @@ class Tuner:
                     r.message = f"{r.not_tried} setting{'s' if r.not_tried != 1 else ''} could not be tried: not enough free memory"
                 else:
                     r.message = "Your current settings are already the fastest we found. Nothing was changed."
-                if r.noise.get("noisy") and not r.not_tried:
+                if r.noise.get("recovered") and not r.not_tried:
+                    r.message = "One measurement was an outlier. The repeat confirmed your usual speed. No setting reliably improved it."
+                elif r.noise.get("noisy") and not r.not_tried:
                     r.message += " (The PC was busy while measuring, so a small gain could be hidden.)"
         r.settings = {"args": chosen_args, "env": chosen_env, "per_request": per_request_chosen}
         cls, fields = "exact", []

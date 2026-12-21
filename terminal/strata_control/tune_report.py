@@ -47,6 +47,8 @@ def _next_step(r: dict[str, Any], name: str | None) -> str:
         return (f"'{name}' is applied at every start. See it with 'strata presets show', or go back with 'strata presets undo'." if name
                 else "The faster settings were not saved.")
     if outcome == "default_confirmed":
+        if (r.get("noise") or {}).get("recovered"):
+            return "Nothing was changed. No setting gave a reliable gain."
         return "Nothing was changed. Your settings are already the fastest of what was tried."
     if outcome == "inconclusive":
         return "Nothing was changed. Close other programs and tune again."
@@ -70,6 +72,13 @@ def build(result: dict[str, Any], preset_name: str | None = None) -> str:
         if noise.get("threshold_pct") is not None:
             lines.append(f"To count, a setting had to be at least +{float(noise['threshold_pct']):.1f}% faster; identical runs on this PC differed by "
                          f"{float(noise.get('aa_gap') or 0.0) * 100:.1f}%.")
+        if noise.get("recovered"):
+            lines.append(f"The repeat at {noise['retry_tok_s']:.1f} tok/s agreed with the other runs apart from one "
+                         f"at {noise['outlier_tok_s']:.1f} tok/s. The required gain stayed the same.")
+        elif noise.get("retry_tok_s") is not None:
+            lines.append(f"The repeat at {noise['retry_tok_s']:.1f} tok/s did not resolve the variation.")
+        elif noise.get("retry_status"):
+            lines.append("The repeat did not produce a usable speed.")
     elif result.get("message"):
         lines.append(str(result["message"]))
     arms = [a for a in result.get("arms") or [] if a.get("status") != "skipped"]
