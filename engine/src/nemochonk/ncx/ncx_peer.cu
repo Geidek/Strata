@@ -257,7 +257,7 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
 // ---------------------------------------------------------------------------------------------
 PeerExperts::~PeerExperts() {
     if (!inited_) return;
-    if (timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): send -> combine time of each layer of the last step
+    if (timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): last step, one interval per layer
         cudaSetDevice(dev0_);
         cudaDeviceSynchronize();
         double tot = 0;
@@ -266,7 +266,9 @@ PeerExperts::~PeerExperts() {
             if (tev_[0][s] && tev_[1][s] && cudaEventElapsedTime(&ms, tev_[0][s], tev_[1][s]) == cudaSuccess) tot += ms;
             float m1 = 0;
             if (tev1_[0][s] && tev1_[1][s]) cudaEventElapsedTime(&m1, tev1_[0][s], tev1_[1][s]);
-            std::fprintf(stderr, "[peer-time] layer %2d send->combine %.3f ms, peer expert kernels %.3f ms\n", s, ms, m1);
+            std::fprintf(stderr, "[peer-time] layer %2d %s %.3f ms, peer expert kernels %.3f ms\n", s,
+                         direct_ ? "send->combine" : "main stream waiting for peer", ms, m1);
+            for (int i = 0; i < 2; ++i) if (tev_[i][s]) cudaEventDestroy(tev_[i][s]);
         }
         std::fprintf(stderr, "[peer-time] sum %.3f ms\n", tot);
         if (mb_) {
@@ -287,6 +289,8 @@ PeerExperts::~PeerExperts() {
     }
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
+    if (timing_) for (int s = 0; s < n_moe_; ++s)
+        for (int i = 0; i < 2; ++i) if (tev1_[i][s]) cudaEventDestroy(tev1_[i][s]);
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
     cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
     cudaFree(xs1_.aq); cudaFree(xs1_.as);
@@ -582,6 +586,14 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
     }
 }
 
+void PeerExperts::read_staged_row(int32_t* ids, uint16_t* latent) const {
+    // The helper and the CPU only read h_disp_. Wait for its producer, not for
+    // the local expert prep and any pending promotion on the main stream.
+    PCK_FATAL(cudaEventSynchronize(ev_in_));
+    std::memcpy(ids, h_disp_, 10 * sizeof(*ids));
+    if (latent) std::memcpy(latent, h_disp_ + sz_ids_, 768 * sizeof(*latent));
+}
+
 void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                             ExpertScratch& xs0, cudaStream_t st0) {
     launch_expert_prep(d_lat0, T, xs0, st0);
@@ -599,7 +611,17 @@ void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_
         if (timing_ && tev_[1][slot]) cudaEventRecord(tev_[1][slot], st0);
         return;
     }
+    // Measure only the dependency left on the main GPU after the independent
+    // work. Both timestamps use the same device clock. No host wait is added.
+    if (timing_ && !direct_) {
+        if (!tev_[0][slot]) {
+            PCK_FATAL(cudaEventCreate(&tev_[0][slot]));
+            PCK_FATAL(cudaEventCreate(&tev_[1][slot]));
+        }
+        PCK_FATAL(cudaEventRecord(tev_[0][slot], st0));
+    }
     PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_ : ev_yp_, 0));
+    if (timing_ && !direct_) PCK_FATAL(cudaEventRecord(tev_[1][slot], st0));
     k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
     PCK_FATAL(cudaEventRecord(ev_merge_, st0));
     merge_recorded_ = true;
