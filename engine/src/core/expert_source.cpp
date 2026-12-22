@@ -7,6 +7,7 @@
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/page_cache_drop.hpp"
+#include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -4120,6 +4121,17 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #endif
 }
 
+static int partial_pin_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_PARTIAL_PIN");
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+        if (v && std::strcmp(v, "2") == 0) return 2;
+#endif
+        return v && std::atoi(v) != 0 ? 1 : 0;
+    }();
+    return mode;
+}
+
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
@@ -4616,15 +4628,13 @@ bool FileExpertSource::pin_cache_complement(
                 // opt-in (STRATA_PARTIAL_PIN=1): on the RTX 5070 PC the GPU's PCIe share of the misses measured no
                 // faster than the CPU computing them (7.30 / 7.44 tok/s with 24 / 16 GiB registered against 7.05-7.74
                 // unpinned at a 40 GiB budget), and registering adds startup time and driver memory pressure
-                static const bool partial_on = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
+                const bool partial_on = partial_pin_mode() != 0;
                 // at most STRATA_PARTIAL_PIN_GIB (default 24): registering 30 GiB of a 40 GiB arena left the driver
                 // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
                 static const uint64_t pin_cap = [] {
                     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
-                    return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
+                    const double fallback = partial_pin_mode() == 2 ? 4.0 : 24.0;
+                    return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : fallback) * 1073741824.0);
                 }();
                 if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
@@ -4735,6 +4745,8 @@ bool FileExpertSource::pin_cache_complement(
                     std::snprintf(msg, sizeof msg, "%.2f GiB of it registered for the GPU (the hottest)",
                                   (double) partial_pin / 1073741824.0);
                     note += std::string("; ") + msg;
+                    if (partial_pin_mode() == 2 && partial_pin > 0 && partial_pin < bytes)
+                        note += "; PCIe share prefers registered misses";
                 }
                 if (!paced) lock_off = partial_pin;
                 // (paced: lock_off was set above)
@@ -5749,6 +5761,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
+        bool use_pick = fetch_on;
         if (fetch_on) {
             int mq[kMaxWindowEntries], nm = 0;
             for (int q = 0; q < nd; ++q) {
@@ -5761,6 +5774,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
+        } else if (m > 0 && partial_pin_mode() == 2 && P.pcie_mode == 2 && !P.device_hits_only &&
+                   !d.fs && !d.peer && d.remote_count == 0 && !d.pcie_model.on && !q4s_layout()) {
+            // With a partially pinned complement, some of the last m misses can only run on
+            // the CPU. Fill their places from earlier registered misses, keeping m unchanged.
+            const auto* file = dynamic_cast<const FileExpertSource*>(d.src);
+            if (file && file->pinned_bytes() > 0 && file->pinned_bytes() < file->resident_bytes()) {
+                strata::pcie_pick_pinned(pick, nd, m, (int) std::min<int64_t>(P.staging_cap, nd), [&](int q) {
+                    const int32_t e = ids[distinct[q]];
+                    return !skip_d[q] && e >= 0 && e < d.n_expert &&
+                           d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                           file->device_alias(d.layers, e) != nullptr;
+                });
+                use_pick = true;
+            }
         }
         void* fs_wait_evs[64];
         int32_t fs_wait_exp[64];
@@ -5809,7 +5836,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         ++miss_rank;
                     }
                 } else {
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if ((use_pick ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
