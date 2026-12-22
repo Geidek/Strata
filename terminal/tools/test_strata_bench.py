@@ -185,6 +185,23 @@ class PromptDecodeTests(unittest.TestCase):
                 {"prompt_n": 4096, "prompt_ms": 100.0, "prompt_per_second": 100.0,
                  "predicted_n": gen, "predicted_ms": 200.0, "predicted_per_second": tps}}
 
+    def test_stream_chunks_never_count_as_tokens(self):
+        response = self.reply(gen=12)
+        response["pieces"] = 3
+        response["timings"]["predicted_n"] = 11
+        self.assertEqual(B.digest(response)["generated_tokens"], 12)
+        response["usage"] = None
+        self.assertEqual(B.digest(response)["generated_tokens"], 11)
+        response["timings"] = None
+        with mock.patch.object(B, "chat", return_value=response):
+            s = B.Suite("http://127.0.0.1:1", "", 32768, 1, False, log=lambda *a: None)
+            s.run_prompt(4096, "4K")
+        p = s.out["prompts"]["4K"]
+        self.assertIsNone(p["generated_tokens"])
+        self.assertIsNone(p["decode_tps"])
+        row = next(line for line in B.results_table(s.out) if "4K prompt" in line)
+        self.assertNotIn("cap", row)
+
     def test_run_prompt_aggregates_generated_tokens_and_decode(self):
         with mock.patch.object(B, "chat", side_effect=[self.reply(), self.reply(), self.reply()]):
             s = B.Suite("http://127.0.0.1:1", "", 32768, 3, False, log=lambda *a: None)

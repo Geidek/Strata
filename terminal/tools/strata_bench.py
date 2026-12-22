@@ -196,7 +196,8 @@ def digest(r: dict) -> dict:
     u, t = r.get("usage") or {}, r.get("timings") or {}
     gen = u.get("completion_tokens")
     if gen is None:
-        gen = r.get("pieces") or 0
+        # A streamed delta can contain several tokens or part of one.
+        gen = t.get("predicted_n")
     prompt_tokens = u.get("prompt_tokens")
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
     if cached is None:
@@ -947,7 +948,7 @@ def results_table(out: dict) -> list[str]:
         lines.append(row("short chat", fmt(c.get("prompt_tokens"), 0), "0", fmt(c.get("generated_tokens"), 0),
                          (c.get("ttft_s") or {}).get("n", 0), "not measured", fmt(c.get("decode_tps")), fmt(c.get("ttft_s"), 2)))
     for k, v in out["prompts"].items():
-        gen = fmt(v["generated_tokens"], 0) if v.get("generated_tokens") else str(LONG_MAX_TOKENS) + " cap"   # old reports: cap only
+        gen = fmt(v["generated_tokens"], 0) if "generated_tokens" in v else str(LONG_MAX_TOKENS) + " cap"   # old reports: cap only
         runs = (v.get("ttft_s") or {}).get("n", 0)
         dec = fmt(v.get("decode_tps"))
         if "decode_tps" in v:
