@@ -230,6 +230,12 @@ int main() {
         const uint64_t available = (uint64_t) (19.2 * (double) GiB);
         const uint64_t complement = (uint64_t) (14.17 * (double) GiB);
         const uint64_t lend = (uint64_t) (1.4 * (double) GiB);
+        const uint64_t tight = 5ull * GiB;
+        check(fallback_budget(tight, current) == 0, "initial 8 GiB reserve leaves no budget at 5 GiB");
+        check(dynamic_resident_headroom(current, tight, GiB / 2, 0) == floor + margin,
+              "after GPU placement a 512 MiB complement fits with 4.25 GiB headroom and margin");
+        check(dynamic_resident_headroom(current, tight, GiB, 0) == current,
+              "insufficient room for the margin keeps the initial zero-budget policy");
         check(dynamic_resident_headroom(current, available, complement, lend) == floor,
               "19.2 GiB available, 14.17 GiB complement and 1.4 GiB loan copies: use the 4 GiB floor");
         check(dynamic_resident_headroom(current, 20ull * GiB + margin, 12ull * GiB, 1ull * GiB) == 7ull * GiB,
