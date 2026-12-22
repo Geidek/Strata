@@ -17852,6 +17852,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GLIMMER_SYCL_SPILLS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp",
+     "line": 685,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Set to 1 to report spills from compiled Glimmer SYCL kernels.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "33ce61becc",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "33ce61becc",
+   "last_date": "2026-12-21"
+  },
+  {
+   "name": "STRATA_GLIMMER_SYCL_SPILLS_ALL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_rt.dp.cpp",
+     "line": 561,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Include kernels with zero spill bytes in the Glimmer SYCL spill report.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "33ce61becc",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "33ce61becc",
+   "last_date": "2026-12-21"
+  },
+  {
    "name": "STRATA_GRAPH_PRIO",
    "backends": [
     "cuda"
