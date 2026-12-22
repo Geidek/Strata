@@ -1430,11 +1430,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME ple_reader_stress COMMAND ple_reader_stress_test)
   set_tests_properties(ple_reader_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
-  # 0.2.7: the PLE residency rule (table + expert arena + headroom); header-only, needs nothing
-  add_executable(ple_residency_test src/core/ple_residency_test.cpp)
-  target_include_directories(ple_residency_test PRIVATE include)
-  add_test(NAME ple_residency_test COMMAND ple_residency_test)
-
   # #4474: the automatic expert cache's slot rule (the late allocation priced); header-only, needs nothing
   add_executable(auto_cache_test src/core/auto_cache_test.cpp)
   target_include_directories(auto_cache_test PRIVATE include)

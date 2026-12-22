@@ -183,6 +183,7 @@ class RamKept(unittest.TestCase):
         with mock.patch("builtins.print") as printed:
             K.with_ram_keep_env(gguf_cfg(), list(ISSUE_ARGS), env, ram_gib=31.1, windows=True, discrete=True)
         self.assertEqual(env["STRATA_RAM_KEEP_GIB"], "7")
+        self.assertNotIn("STRATA_AUTO_RAM_KEEP_GIB", env)
         self.assertEqual(printed.call_count, 1)
         again = dict(env, STRATA_RAM_KEEP_GIB="3")
         K.with_ram_keep_env(gguf_cfg(), list(ISSUE_ARGS), again, ram_gib=31.1, windows=True, discrete=True, announce=False)
@@ -190,6 +191,17 @@ class RamKept(unittest.TestCase):
         off = {}
         K.with_ram_keep_env(gguf_cfg(), list(ISSUE_ARGS), off, ram_gib=31.1, windows=False, discrete=True, announce=False)
         self.assertEqual(off, {})
+
+    def test_dynamic_reserve_only_marks_the_launchers_own_floor(self):
+        opts = dict(ram_gib=31.1, windows=True, discrete=True, announce=False)
+        env = {"STRATA_DYNAMIC_RAM_RESERVE": "1"}
+        K.with_ram_keep_env(gguf_cfg(), list(ISSUE_ARGS), env, **opts)
+        self.assertEqual(env["STRATA_RAM_KEEP_GIB"], "7")
+        self.assertEqual(env["STRATA_AUTO_RAM_KEEP_GIB"], "7")
+        manual = dict(env, STRATA_RAM_KEEP_GIB="6", STRATA_AUTO_RAM_KEEP_GIB="6")
+        K.with_ram_keep_env(gguf_cfg(env=manual), list(ISSUE_ARGS), manual, **opts)
+        self.assertEqual(manual["STRATA_RAM_KEEP_GIB"], "6")
+        self.assertNotIn("STRATA_AUTO_RAM_KEEP_GIB", manual)
 
     def test_the_conversation_cache_keeps_the_same_ram(self):
         out = K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=True, discrete=True)

@@ -147,7 +147,7 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
                 "--resident-cpu-experts", "--mmap-experts")
     flags.update({flag: True for flag in switches if flag in args})
     configured = cfg.get("env") or {}
-    reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_RESIDENT_HEADROOM_GIB")
+    reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_RESIDENT_HEADROOM_GIB", "STRATA_DYNAMIC_RAM_RESERVE")
     env = {key: str(configured[key]) if key in configured else os.environ[key]
            for key in reserve_names if key in configured or key in os.environ}
     return {"args": flags, "env": env}

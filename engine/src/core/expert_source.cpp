@@ -4123,7 +4123,8 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    bool dynamic_reserve) {
     err.clear();
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
@@ -4183,7 +4184,10 @@ bool FileExpertSource::pin_cache_complement(
     // filled the complement (empty: all of them, or no budget).  The stage lend regions are appended in this order further down, so the
     // reserved ones are certain to be kept.
     std::vector<size_t> lend_reserved_prefix;
-    if (budget_bytes > 0) {
+    // The pre-placement fallback can have a zero budget under the original 8 GiB reserve.
+    // Check the actual complement before deciding whether to keep that whole-copy path.
+    const bool size_dynamically = dynamic_reserve && budget_automatic_ && !what_fits && additional_gpu_pairs.empty();
+    if (budget_bytes > 0 || size_dynamically) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; Windows commit capacity also limits the allocation (#730).
         uint64_t physical = 0;
@@ -4194,9 +4198,29 @@ bool FileExpertSource::pin_cache_complement(
             return false;
         }
         budget_physical = physical;
-        const uint64_t available = std::min(physical, budget_commit);
-        const char* limit = budget_commit < physical ? "commit" : "RAM";
-        const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit, headroom_bytes);
+        if (size_dynamically) {
+            const uint64_t available = std::min(physical, budget_commit);
+            const char* limit = budget_commit < physical ? "commit" : "RAM";
+            // Only here do we know both the actual non-GPU bytes and the prompt slots that need a second copy.
+            uint64_t loan = 0;
+            if (lend_from_slot >= 0)
+                for (int64_t slot = lend_from_slot; slot < n_slots; ++slot)
+                    loan = arena_need_with_keep(loan, slot_bytes[(size_t) slot]);
+            const uint64_t chosen = dynamic_resident_headroom(headroom_bytes, available, bytes, loan);
+            if (chosen < headroom_bytes) {
+                headroom_bytes = chosen;
+                // Size the copy against this snapshot with the same 256 MiB margin as the automatic clamp.
+                budget_bytes = detail::clamp_resident_budget(available, physical, budget_commit, chosen);
+            }
+            std::fprintf(stderr, "strata: dynamic RAM reserve: %.2f GiB available (%s), %.2f GiB outside the GPU, "
+                                 "%.2f GiB prompt copies requested, %.2f GiB reserve\n",
+                         (double) available / kGiB, limit, (double) bytes / kGiB, (double) loan / kGiB, (double) chosen / kGiB);
+        }
+    }
+    if (budget_bytes > 0) {
+        const uint64_t available = std::min(budget_physical, budget_commit);
+        const char* limit = budget_commit < budget_physical ? "commit" : "RAM";
+        const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, budget_physical, budget_commit, headroom_bytes);
         if (budget_bytes > clamped) {
             // #403: 256 MiB under the room, so the engine's own allocations after this reading still leave the
             // headroom (a budget clamped to exactly the room failed the safety check below on a reading a few MB

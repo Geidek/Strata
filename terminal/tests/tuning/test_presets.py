@@ -206,6 +206,15 @@ class StoreTest(unittest.TestCase):
         now["memory_policy"]["env"]["STRATA_RAM_KEEP_GIB"] = "8"
         self.assertEqual(presets.staleness(p, now)["state"], "soft")
 
+    def test_dynamic_reserve_change_suggests_rechecking_a_tuning(self):
+        preset = self.make()
+        key = "STRATA_DYNAMIC_RAM_RESERVE"
+        now = identity()
+        now["memory_policy"] = presets.memory_policy({**CFG, "env": {key: "0"}})
+        preset["identity"] = copy.deepcopy(now)
+        now["memory_policy"] = presets.memory_policy({**CFG, "env": {key: "1"}})
+        self.assertEqual(presets.staleness(preset, now)["state"], "soft")
+
     def test_per_request_defaults_reach_the_sampling_block(self):
         res = copy.deepcopy(RESULT)
         res["settings"]["per_request"] = {"spec_min_p": 0.7}
