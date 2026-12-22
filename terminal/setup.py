@@ -16624,11 +16624,11 @@ def nemochonk_ram_available_gib(ram_gib: float) -> float | None:
     return min(float(free), float(ram_gib)) if ram_gib else float(free)
 
 
-def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None) -> dict:
+def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None, peer_pool=False) -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
     return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
                                      vision_device_choice=getattr(a, "vision_mode", None) or getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
-                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib)
+                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib, peer_pool=peer_pool)
 
 
 def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -16687,7 +16687,25 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the Strata packs)")
-    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail)
+    peer_pool = False
+    roles = getattr(a, "_roles", None)
+    if backend == "cuda" and pack and isinstance(roles, dict) and "CUDA_VISIBLE_DEVICES" not in os.environ:
+        card_indexes = [int(c.get("index", i)) for i, c in enumerate(cards)]
+        ordered_indexes = nemochonk_fit.main_first_gpu_order(card_indexes, roles)
+        by_index = {int(c.get("index", i)): c for i, c in enumerate(cards)}
+        if ordered_indexes and set(ordered_indexes) == set(card_indexes):
+            cards = [by_index[i] for i in ordered_indexes]
+        try:
+            role_map = {int(i): str(role).strip().lower() for i, role in roles.items()}
+        except (TypeError, ValueError):
+            role_map = {}
+        main_ids = [i for i, role in role_map.items() if role == "main"]
+        helper_ids = {i for i, role in role_map.items() if role == "helper"}
+        peer_pool = len(main_ids) == 1 and main_ids[0] in card_indexes and any(i in helper_ids for i in card_indexes)
+        if peer_pool and len(cards) > 2:
+            # NCX takes at most two cards. The visible order keeps this first Helper at logical GPU 1 too.
+            cards = cards[:2]
+    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail, peer_pool=peer_pool)
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
@@ -16775,7 +16793,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, side(nemochonk_family.DMTP5_FILE), shard_own(nemochonk_family.DMTP5_FILE), "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
-        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail)
+        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail, peer_pool=peer_pool)
     else:                                              # a community GGUF or the original folder: PR #10138's own plan (its MTP / projector companions are found beside the file)
         built = nemochonk_family.build_run_config(path, "component:strata-nemochonk", cards, ram_gib, ctx=ctx, mtp=getattr(a, "mtp", None) != "off")
         plan = {**plan, "args": built["args"][2:], "mode": built["mode"], "note": built["note"], "mtp": built["mtp"]}

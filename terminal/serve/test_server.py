@@ -2307,6 +2307,9 @@ class GpuChoice(unittest.TestCase):
         line = card_note(both, child_env(both))
         self.assertIn("GPU 1, then GPU 0", line)
         self.assertIn("CUDA0, CUDA1", line)
+        ncx = card_note(dict(both, arch="nemochonk"), {"CUDA_VISIBLE_DEVICES": "1,0"})
+        self.assertIn("GPU 1 = CUDA0, GPU 0 = CUDA1", ncx)
+        self.assertNotIn("stage order", ncx)
         for same in ({"gpu": 0, "args": []}, {"gpu": [0, 1], "args": [], "gpu_order": "as_given"}, {"args": []}, {"gpu": 1, "backend": "hip"}):
             self.assertIsNone(card_note(same, child_env(same)), same)       # the numbers agree, or no card was chosen, or AMD (its own numbering)
 

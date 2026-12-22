@@ -290,14 +290,32 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
 
 def _gpu_indices(cfg: dict) -> list[int]:
     raw = cfg.get("gpu")
-    raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
+    raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [])
     out = []
     for v in raw:
         try:
             out.append(int(v))
         except (TypeError, ValueError):
             pass
+    if str(cfg.get("backend") or "cuda").lower() == "cuda":
+        from strata_control import gpu_roles, nemochonk_fit
+        roles, _ = gpu_roles.saved_roles(cfg)
+        if roles is not None:
+            if not out:
+                out = gpu_roles.engine_order(roles)
+            if _cuda_visibility_overridden(cfg):
+                return out or [0]            # a caller-owned visibility list owns CUDA's logical ordinals
+            primary_first = nemochonk_fit.main_first_gpu_order(out, roles)
+            if primary_first:
+                return primary_first
     return out or [0]
+
+
+def _cuda_visibility_overridden(cfg: dict, environ=None) -> bool:
+    """Whether the caller or saved settings name CUDA's visible devices, including an explicit empty list."""
+    env = os.environ if environ is None else environ
+    saved = cfg.get("env")
+    return "CUDA_VISIBLE_DEVICES" in env or (isinstance(saved, dict) and "CUDA_VISIBLE_DEVICES" in saved)
 
 
 def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> float | None:
@@ -326,6 +344,49 @@ def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
     return n if n > 0 else None
 
 
+def _role_peer_plan(args: list[str], cfg: dict, mine: list[str], model: str, total: float, available: float, environ=None) -> dict | None:
+    """One live placement plan for a native CUDA pack with a saved Main and Helper, including older profiles."""
+    if str(cfg.get("backend") or "cuda").lower() != "cuda" or _cuda_visibility_overridden(cfg, environ):
+        return None
+    if not cfg.get("gpu_roles") or any(flag in mine for flag in (
+            "--peer-device", "--peer-auto", "--peer-pool", "--vram-gib", "--vram-gib1", "--ram-gib")):
+        return None
+    if "--peer-auto" in args or ("--peer-device" in args and "--peer-pool" not in args):
+        return None
+    from strata_control import gpu_roles, nemochonk_fit
+    roles, _ = gpu_roles.saved_roles(cfg)
+    if not roles or nemochonk_fit.tier_flag(cfg.get("nemochonk_tier")) != "auto":
+        return None
+    cards = _gpu_indices(cfg)
+    if len(cards) != 2 or [roles.get(i) for i in cards] != ["main", "helper"]:
+        return None
+    build = nemochonk_family.build_of_file(model)
+    if not build or total <= 0:
+        return None
+    vram = [_card_gib(index, amd=False) for index in cards]
+    if any(v is None or v <= 0 for v in vram):
+        return None
+    try:
+        ctx = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
+    except (TypeError, ValueError):
+        return None
+    vision = _flag_value(args, "--vision")
+    draft = _flag_value(args, "--dmtp5")
+    devices = [
+        {**(_lead_card(cfg, amd=False) or {}), "index": cards[0], "vram_gb": vram[0]},
+        {"index": cards[1], "vram_gb": vram[1]},
+    ]
+    return nemochonk_fit.launch_plan(
+        build, devices, total, backend="cuda", ctx=ctx, peer_pool=True,
+        vision=bool(vision), vision_path=vision,
+        vision_device_choice=_flag_value(args, "--vision-mode") or _vision_device_cfg(cfg) or None,
+        dmtp5="on" if draft else "off", dmtp5_path=draft,
+        profile=nemochonk_family.resource_profile(cfg.get(nemochonk_family.RESOURCE_PROFILE_KEY)),
+        ram_reserve_gib=person_ram_reserve_gib(cfg, environ), ram_available_gib=available or None,
+        vram_reserve_mib=person_vram_reserve_mib(cfg, mine),
+    )
+
+
 def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, exe: str | None = None) -> list[str]:
     """The memory flags of a start of one of our packs, the Computer use rule exactly as Qwen4 has it (nemochonk_family.RAM_RESERVE_*):
     * `--ram-gib X`: the experts the card cannot hold are pinned in the RAM that is free NOW less the profile's reserve ("performance", the default: 2 GiB; "work": a fifth of the RAM, 5 to 8 GiB; the
@@ -341,6 +402,11 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
         return args
     if str(cfg.get("backend") or "").lower() == "metal":
         return args
+    # Setup writes its automatic peer flags into args_written. Never reuse that pair after the
+    # caller restricts visible devices or switches a card Off. Hand-written flags still win.
+    if ("--peer-pool" in (cfg.get("args_written") or []) and cfg.get("gpu_roles")
+            and not any(flag in mine for flag in ("--peer-pool", "--peer-device", "--peer-auto"))):
+        args = _drop(_drop(args, "--peer-pool"), "--peer-device")
     profile = nemochonk_family.resource_profile(cfg.get(nemochonk_family.RESOURCE_PROFILE_KEY))
     for flag in ("--ram-gib", "--vram-gib", "--vram-gib1"):
         if flag not in mine:
@@ -352,8 +418,16 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
             from strata_control import nemochonk_fit
             vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
-            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
-                                                  extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
+            peer = _role_peer_plan(args, cfg, mine, model, total, avail, environ)
+            if peer and "--peer-device" in peer["args"] and "--peer-device" not in args:
+                args = [*args, "--peer-device", "1"]
+            if peer and "--peer-pool" in peer["args"]:
+                if "--peer-pool" not in args:
+                    args = [*args, "--peer-pool"]
+                gib = peer["experts_ram_gib"]
+            else:
+                gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
+                                                      extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None

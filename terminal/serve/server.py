@@ -4856,8 +4856,16 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     elif hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
+        nemo_roles = (nemochonk_kind.is_nemochonk(cfg) and str(cfg.get("backend") or "cuda").lower() == "cuda"
+                      and gpu_roles_active(cfg))
+        if not (nemo_roles and nemochonk_kind._cuda_visibility_overridden(cfg)):
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"  # own default order (fastest first) can number the cards otherwise
+            order = ordered_gpus(cfg)
+            if nemo_roles:
+                # NemoChonk's first selected CUDA device is its primary. Put an explicit Main first so it is logical GPU 0;
+                # other engines keep the shared layer-split order (Helper(s), then Main).
+                order = nemochonk_kind._gpu_indices(cfg)
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in order)
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
     setup_lanecell_dropped(cfg, env)                 # 0.2.34: an older setup's STRATA_ATTN_LANECELL=1 (780M / 890M switch set) is not passed on
@@ -11446,7 +11454,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):
                 ap.error("each hy4-flash replica needs one distinct GPU")
         if not groups:  # start_replicas checks the per-engine budget on its own card group
-            warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
+            preview_args = engine_args(cfg, announce=False) if "args" in cfg else []
+            warn_budget_over_ram(preview_args)
         note = None if groups else card_note(cfg, env)
         if note:
             print(note, flush=True)
@@ -11462,6 +11471,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             except ValueError as e:
                 raise SystemExit(f"[strata] config {e}")
             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
+        elif not groups and nemochonk_kind.is_nemochonk(cfg):
+            if "--peer-device" in preview_args:
+                mode = "hybrid expert pool" if "--peer-pool" in preview_args else "resident experts"
+                print(f"[strata] NemoChonk requested {mode} on the helper GPU.", flush=True)
         elif not groups and len(gpu_list(cfg)) > 1:
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)

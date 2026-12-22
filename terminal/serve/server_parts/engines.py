@@ -1210,6 +1210,9 @@ def card_note(cfg: dict, env: dict) -> str | None:
     names = [f"CUDA{i}" for i in range(len(mine))]
     if len(mine) == 1:
         return f"[strata] running on GPU {mine[0]} (as nvidia-smi numbers it); the engine's log calls it GPU 0 / CUDA0"
+    if str(cfg.get("arch") or "").lower() == "nemochonk":
+        mapping = ", ".join(f"GPU {card} = CUDA{i}" for i, card in enumerate(mine))
+        return f"[strata] NemoChonk device order (nvidia-smi to engine): {mapping}. CUDA0 is Main."
     return (f"[strata] cards in stage order: GPU {', then GPU '.join(mine)} (as nvidia-smi numbers them); the engine's log calls them "
             f"{', '.join(names)} - the first runs the first layers and the picture reader, the last runs the head and the draft layer")
 

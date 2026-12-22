@@ -355,6 +355,67 @@ class DraftingDefaultNote(unittest.TestCase):
         vram_gib = float(got[got.index("--vram-gib") + 1])
         self.assertGreater(vram_gib, 28.0, f"expected R9700 32 GB cap, not 16 GB RX 9070 XT cap: {got}")
 
+    def test_an_old_explicit_main_helper_pack_profile_gets_a_bounded_peer_pool(self):
+        from unittest import mock
+        model = "C:/m/NemoChonk-Nano-95B-A7B-Compact.strata"
+        base = ["--model", model, "--ctx", "262144", "--vision", "C:/m/Vision.strata", "--vision-mode", "cpu"]
+        cfg = {
+            "arch": "nemochonk", "exe": "component:strata-nemochonk", "args": list(base),
+            "gpu": [0, 1], "gpu_order": "as_given", "gpu_roles": {"0": "helper", "1": "main"},
+            "gpus_asked": True, "nemochonk_plan": {"tier": "nvme"},
+        }
+        card = {"vendor": "nvidia", "name": "NVIDIA GeForce GTX 1080 Ti"}
+        vram = lambda index, *a, **k: 11.0 if index == 1 else 8.0
+        with mock.patch.object(K, "_card_gib", side_effect=vram), \
+                mock.patch.object(K, "_lead_card", return_value=card), \
+                mock.patch.object(K, "_ram_now", return_value=(64.0, 48.0)):
+            got = K.engine_args(cfg, announce=False)
+        self.assertEqual(got.count("--peer-device"), 1)
+        self.assertEqual(got[got.index("--peer-device") + 1], "1")
+        self.assertEqual(got.count("--peer-pool"), 1)
+        ram = float(got[got.index("--ram-gib") + 1])
+        self.assertGreater(ram, 0.0)
+        self.assertLessEqual(ram, 64.0)                                     # engine RAM tier is still bounded
+        from strata_control import nemochonk_fit
+        self.assertLess(ram, nemochonk_fit.experts_gib("Compact"))         # peer VRAM is removed before sizing the host tier
+
+        # A saved GPU reserve is applied on both selected cards at each start.
+        reserved = {**cfg, "vram_reserve_mib": 1024}
+        with mock.patch.object(K, "_card_gib", side_effect=vram), \
+                mock.patch.object(K, "_lead_card", return_value=card), \
+                mock.patch.object(K, "_ram_now", return_value=(64.0, 48.0)):
+            reserved_args = K.engine_args(reserved, announce=False)
+        self.assertEqual(reserved_args[reserved_args.index("--vram-gib") + 1], "10")
+        self.assertEqual(reserved_args[reserved_args.index("--vram-gib1") + 1], "7")
+
+        # A plain two-card config and a manual memory override keep their existing route.
+        plain = {"args": list(base), "gpu": [0, 1]}
+        manual = {**cfg, "user_args": ["--vram-gib", "10"]}
+        with mock.patch.object(K, "_card_gib", side_effect=vram), \
+                mock.patch.object(K, "_lead_card", return_value=card), \
+                mock.patch.object(K, "_ram_now", return_value=(64.0, 48.0)):
+            self.assertNotIn("--peer-pool", K.engine_args(plain, announce=False))
+            manual_args = K.engine_args(manual, announce=False)
+        self.assertNotIn("--peer-pool", manual_args)
+        self.assertEqual(manual_args[manual_args.index("--vram-gib") + 1], "10")
+
+        filtered = {**cfg, "env": {"CUDA_VISIBLE_DEVICES": "0"}}
+        with mock.patch.object(K, "_card_gib", side_effect=vram), \
+                mock.patch.object(K, "_lead_card", return_value=card), \
+                mock.patch.object(K, "_ram_now", return_value=(64.0, 48.0)):
+            filtered_args = K.engine_args(filtered, announce=False)
+        self.assertNotIn("--peer-pool", filtered_args)                # an explicit CUDA device filter owns logical ordinals
+        generated = [*base, "--peer-device", "1", "--peer-pool"]
+        limited = {**filtered, "args": generated, "args_written": generated}
+        self.assertNotIn("--peer-device", K.engine_args(limited, announce=False))
+        with mock.patch.object(K, "_card_gib", side_effect=vram), \
+                mock.patch.object(K, "_lead_card", return_value=card), \
+                mock.patch.object(K, "_ram_now", return_value=(32.0, 20.0)):
+            refreshed = K.engine_args(dict(cfg, args=generated, args_written=generated), announce=False)
+        self.assertEqual(refreshed.count("--peer-device"), 1)
+        self.assertEqual(refreshed.count("--peer-pool"), 1)
+        self.assertLess(float(refreshed[refreshed.index("--ram-gib") + 1]), 20)
+
 
 if __name__ == "__main__":
     unittest.main()
