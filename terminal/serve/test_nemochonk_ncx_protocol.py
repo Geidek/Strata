@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -60,6 +63,39 @@ class Info(unittest.TestCase):
     def test_empty_info_never_raises(self):
         view = nemochonk_kind.stats_view({}, {}, {})
         self.assertIsNone(view["images"])
+
+
+@unittest.skipUnless(os.getenv("STRATA_TEST_NCX_PEER_EXE") and os.getenv("STRATA_TEST_NCX_PACK_DIR"),
+                     "requires two free CUDA devices and the Compact and Vision packs")
+class StagedPeerDecode(unittest.TestCase):
+    def test_overlap_preserves_greedy_tokens_with_cpu_experts_and_vision(self):
+        root = Path(os.environ["STRATA_TEST_NCX_PACK_DIR"])
+        pack = root / "NemoChonk-Nano-95B-A7B-Compact.strata"
+        vision = root / "NemoChonk-Nano-95B-A7B-Vision.strata"
+        cmd = [os.environ["STRATA_TEST_NCX_PEER_EXE"], "--serve", "--model", str(pack), "--vision", str(vision),
+               "--vision-mode", "cpu", "--ctx", "262144", "--peer-device", "1", "--peer-staged", "--peer-pool",
+               "--cpu-experts", "6", "--spec", "0"]
+        # Native tokenizer, reasoning off. Ask for a long explanation of a rainbow.
+        prompt = "1,3,212988,9529,1834,9529,4087,1263,192933,17996,1413,11564,1327,22296,4335,1320,1769,5706,1046,28830,1722,9909,1032,6645,12003,1046,4"
+        reference = None
+        for enabled in ("0", "1"):
+            env = dict(os.environ, NCX_PEER_STRICT="1", NCX_PEER_OVERLAP=enabled, NCX_HT="1",
+                       NCX_PEER_TIME="1", NCX_NO_GRAPH="1")
+            # EOF drains the queued generation. Sending QUIT here would cancel it.
+            proc = subprocess.run(cmd, input=f"GEN 64 temperature=0 {prompt}\n", capture_output=True,
+                                  text=True, errors="replace", timeout=300, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
+            self.assertIn("images=1", proc.stdout)
+            self.assertIn("PEER-POOL (host-staged)", proc.stderr)
+            self.assertIn("main stream waiting for peer", proc.stderr)
+            self.assertRegex(proc.stderr, rf"overlap={enabled} layers=\d+ cpu_joins=[1-9]\d*\b")
+            tokens = [int(x) for x in re.findall(r"^T (\d+)$", proc.stdout, re.MULTILINE)]
+            self.assertEqual(len(tokens), 64, proc.stdout[-300:])
+            self.assertRegex(proc.stdout, r"(?m)^DONE 64 27 [\d.]+ [\d.]+ length ")
+            if reference is None:
+                reference = tokens
+            else:
+                self.assertEqual(tokens, reference)
 
 
 if __name__ == "__main__":

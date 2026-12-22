@@ -12,6 +12,8 @@ set "HERE=%~dp0"
 for %%I in ("%HERE%..") do set "ROOT=%%~fI"
 if exist "%HERE%strata.py" set "ROOT=%HERE%"
 if not exist "%ROOT%\strata.py" goto incomplete
+rem A portable fork bundle can carry its own verified engine packages. Keep the choice scoped to this CLI.
+if not defined STRATA_COMPONENTS_DIR if exist "%ROOT%\components\portable.txt" set "STRATA_COMPONENTS_DIR=%ROOT%\components"
 
 set "PY="
 if defined STRATA_PYTHON goto envpy
