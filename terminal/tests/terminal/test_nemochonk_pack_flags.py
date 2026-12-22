@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 from strata_control import nemochonk_family as F
 from strata_control import nemochonk_fit as N
 
-NCX = {"--model", "--ctx", "--vision", "--vision-mode", "--dmtp5", "--peer-device", "--peer-auto", "--vram-gib", "--vram-gib1", "--ram-gib", "--cpu-experts", "--prefix-cache"}      # ncx_main.cu: its serve options
+NCX = {"--model", "--ctx", "--vision", "--vision-mode", "--dmtp5", "--peer-device", "--peer-auto", "--peer-pool", "--vram-gib", "--vram-gib1", "--ram-gib", "--cpu-experts", "--prefix-cache"}      # ncx_main.cu: its serve options
 PR_ONLY = {"--promote", "--elastic", "--kv", "--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--gpus", "--gpu-ids", "--peer-direct", "--lookup", "--expert-profile",
            "--vram-reserve-gb", "--cpu-threads", "--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--script-filter", "--max-context"}
 
@@ -46,6 +46,8 @@ class Sets(unittest.TestCase):
         self.assertEqual(N.pack_args(65536), ["--ctx", "65536"])
         self.assertEqual(N.pack_args(8192, vision_path="/v", vision_device="cpu", dmtp5_path="/d", peer_device=1, vram_gib=20, ram_gib=48, cpu_experts=6),
                          ["--ctx", "8192", "--vision", "/v", "--vision-mode", "cpu", "--dmtp5", "/d", "--peer-device", "1", "--vram-gib", "20", "--ram-gib", "48", "--cpu-experts", "6"])
+        self.assertEqual(N.pack_args(8192, peer_device=1, peer_pool=True), ["--ctx", "8192", "--peer-device", "1", "--peer-pool"])
+        self.assertNotIn("--peer-pool", N.pack_args(8192, peer_pool=True))             # pool needs a peer device
 
 
 class PackStarts(unittest.TestCase):

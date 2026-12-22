@@ -485,6 +485,36 @@ class LaunchPlan(unittest.TestCase):
         self.assertNotIn("--peer-device", hip_24["args"])
         self.assertEqual(hip_24["mode"], "single_gpu")
 
+    def test_explicit_cuda_main_helper_can_use_a_pool_only_when_the_pair_does_not_fit(self):
+        pair = [card(0, 12), card(1, 12)]
+        automatic = N.launch_plan("Compact", pair, 64.0, backend="cuda", vision=False, dmtp5="off")
+        self.assertNotIn("--peer-device", automatic["args"])           # detected cards alone do not enable multi-GPU
+
+        pooled = N.launch_plan("Compact", pair, 64.0, backend="cuda", vision=False, dmtp5="off", peer_pool=True)
+        self.assertIn("--peer-device", pooled["args"])
+        self.assertEqual(pooled["args"][pooled["args"].index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", pooled["args"])
+        self.assertEqual(pooled["mode"], "peer_pool")
+        self.assertIn("Main", pooled["note"])
+
+        full = N.launch_plan("Compact", [card(4, 24), card(2, 24)], 64.0, backend="cuda", vision=False, dmtp5="off", peer_pool=True)
+        self.assertIn("--peer-device", full["args"])
+        self.assertNotIn("--peer-pool", full["args"])                  # full VRAM keeps the established peer route
+
+        manual = N.launch_plan("Compact", pair, 64.0, backend="cuda", vision=False, dmtp5="off", tier="nvme", peer_pool=True)
+        self.assertNotIn("--peer-pool", manual["args"])                # an explicit tier choice stays authoritative
+        hip = N.launch_plan("Compact", pair, 64.0, backend="hip", vision=False, dmtp5="off", peer_pool=True)
+        self.assertNotIn("--peer-pool", hip["args"])
+
+        no_main_room = N.launch_plan("Ultra", [card(1, 4), card(0, 32)], 64.0, ctx=262144, backend="cuda", vision=False, dmtp5="off", peer_pool=True)
+        self.assertNotIn("--peer-pool", no_main_room["args"])         # Helper VRAM cannot replace Main's trunk and KV room
+
+    def test_explicit_main_order_sets_ncx_peer_as_logical_device_one(self):
+        main_helper = [card(1, 8), {**card(0, 32, "12.0"), "name": "NVIDIA GeForce RTX 5090"}]
+        out = N.launch_plan("Ultra", main_helper, 64.0, backend="cuda", vision=False, dmtp5="off", peer_pool=True)
+        self.assertEqual(out["args"][out["args"].index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", out["args"])
+
 
 class VisionDevice(unittest.TestCase):
     """0.2.36 Vision policy: discrete cards under 40 GB (8/12/16/20/24/32 GB) default the Pixtral Vision encoder (1.62 GiB) to CPU (saving ~2 GiB VRAM for hot experts);

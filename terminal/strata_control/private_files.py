@@ -55,6 +55,7 @@ _TOKEN_ADJUST_PRIVILEGES = 0x20
 _TOKEN_ADJUST_DEFAULT = 0x80
 _TOKEN_OWNER = 4
 _TOKEN_DEFAULT_DACL = 6
+_TOKEN_IS_APP_CONTAINER = 29
 _OWNER = 0x1
 _TOKEN_USER = 1
 _SDDL_REVISION_1 = 1
@@ -351,7 +352,8 @@ def adopt_user_defaults() -> bool:
 
     An elevated process otherwise creates files owned by BUILTIN\\Administrators with a default rule of SYSTEM and
     Administrators only. Setting the token's default owner and default rule to the user's own SID fixes that for every file
-    the process (and what it starts) creates afterwards. Returns True when both were set; never raises.
+    the process (and what it starts) creates afterwards. In an AppContainer, Windows already supplies the defaults
+    needed by the restricted process. Returns True when the appropriate defaults are in effect; never raises.
     """
     if not WINDOWS:
         return False
@@ -363,6 +365,13 @@ def adopt_user_defaults() -> bool:
                                                     ctypes.byref(token)):
             return False
         try:
+            # Replacing an AppContainer token's default DACL with a desktop user's DACL prevents
+            # even the creating process from opening its own anonymous pipes (CreatePipe, error 5).
+            # Keep the OS defaults there. The explicit permissions on private files are independent.
+            container, length = wintypes.DWORD(), wintypes.DWORD()
+            if _advapi.GetTokenInformation(token, _TOKEN_IS_APP_CONTAINER, ctypes.byref(container),
+                                           ctypes.sizeof(container), ctypes.byref(length)) and container.value:
+                return True
             class _Owner(ctypes.Structure):
                 _fields_ = [("owner", ctypes.c_void_p)]
 
