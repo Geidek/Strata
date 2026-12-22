@@ -10,6 +10,30 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
 
 int main() {
     using namespace strata;
+    // Enumerate every placement in a small routing window. Ineligible entries may be
+    // GPU hits, skipped rows, or blobs outside the registered part of RAM.
+    for (int mask = 0; mask < 256; ++mask) {
+        for (int share = 0; share <= 8; ++share) {
+            for (int cap = 0; cap <= 8; ++cap) {
+                bool selected[9] = {};
+                selected[8] = true;
+                pcie_pick_pinned(selected, 8, share, cap, [mask](int q) { return mask & (1 << q); });
+                CHECK(selected[8]);
+                int later = 0;
+                for (int q = 7; q >= 0; --q) {
+                    const bool backed = (mask & (1 << q)) != 0;
+                    CHECK(selected[q] == (backed && later < share && later < cap));
+                    if (backed) ++later;
+                }
+            }
+        }
+    }
+    bool wide[128] = {};
+    pcie_pick_pinned(wide, 128, 100, 100, [](int) { return true; });
+    for (int i = 0; i < 128; ++i) CHECK(wide[i] == (i >= 64));
+    pcie_pick_pinned(wide, 128, 0, 100, [](int) { CHECK(false); return true; });
+    for (bool picked : wide) CHECK(!picked);
+    pcie_pick_pinned(wide, 0, 1, 1, [](int) { CHECK(false); return true; });
     // k: the shipped 1.85 from 30 GB/s up and whenever the rule is off; 0.8 at 12 and below; linear between
     CHECK(near(pcie_pool_k(30.0, true), 1.85));
     CHECK(near(pcie_pool_k(65.0, true), 1.85));

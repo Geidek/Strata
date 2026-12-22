@@ -13,6 +13,20 @@
 
 namespace strata {
 
+// For a partially registered RAM copy, spend the existing transfer allowance on the
+// last eligible distinct misses. Publish the selected groups in forward routing order.
+// The caller still checks each blob at hand-off. No sorting or heap storage per layer.
+template<class Eligible>
+inline void pcie_pick_pinned(bool* pick, int count, int share, int capacity, Eligible eligible) {
+    std::fill_n(pick, count, false);
+    int left = std::min({share, capacity, 64});   // dispatch's dma_src and pcie_i0 arrays
+    for (int q = count - 1; q >= 0 && left > 0; --q) {
+        if (!eligible(q)) continue;
+        pick[q] = true;
+        --left;
+    }
+}
+
 /// The shipped ceiling and the 0.95 of the rule that follows the pool.
 inline constexpr double kPcieCeilingShipped = 0.60;
 inline constexpr double kPcieCeilingFollow  = 0.95;
