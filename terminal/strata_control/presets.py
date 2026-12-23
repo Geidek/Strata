@@ -147,10 +147,16 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
                 "--resident-cpu-experts", "--mmap-experts")
     flags.update({flag: True for flag in switches if flag in args})
     configured = cfg.get("env") or {}
-    reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_RESIDENT_HEADROOM_GIB")
+    reserve_names = ("STRATA_RAM_KEEP_GIB", *tune_knobs.CACHE_ENV)
     env = {key: str(configured[key]) if key in configured else os.environ[key]
            for key in reserve_names if key in configured or key in os.environ}
-    return {"args": flags, "env": env}
+    policy = {"args": flags, "env": env}
+    if "--expert-profile" in args:
+        # A Qwen4 trunk can be shared by different GGUF quantizations and GPU layouts.
+        policy["experts"] = {key: cfg.get(key) for key in ("gpu", "gpu_order", "gpu_roles", "layer_split", "model_name")}
+        policy["experts"].update({k: v for k, v in zip(args, args[1:]) if k in
+                                  ("--ple-gguf", "--expert-profile", "--layer-split", "--prefill", "--expert-cache")})
+    return policy
 
 
 def engine_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:
@@ -227,7 +233,12 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
         hard.append(older)                             # a measurement of OUR OWN on another engine is not applied on its own; the 2-minute re-check refreshes it (record_recheck)
     elif engine_changed(oe, ne):
         soft.append("the engine build changed")
-    if "memory_policy" in now and old.get("memory_policy") != now["memory_policy"]:
+    tuned_env = (preset.get("settings") or {}).get("env") or {}
+    old_policy, new_policy = old.get("memory_policy") or {}, now.get("memory_policy") or {}
+    if (any(k in tuned_env for k in tune_knobs.CACHE_ENV) and old_policy != new_policy
+            or "experts" in old_policy and old_policy.get("experts") != new_policy.get("experts")):
+        hard.append("the expert cache or GPU layout changed")
+    elif "memory_policy" in now and old.get("memory_policy") != now["memory_policy"]:
         soft.append("the RAM and conversation cache settings have not been checked for this tuning")
     os_, ns = (old.get("hardware") or {}).get("soft") or {}, (now.get("hardware") or {}).get("soft") or {}
     if os_.get("driver") and ns.get("driver") and os_["driver"] != ns["driver"]:
@@ -336,7 +347,7 @@ def create(result: dict[str, Any], *, choices: dict[str, Any], identity: dict[st
         "baseline": {"args": base_args or {}, "decode_tok_s": base.get("decode_tok_s"), "pp4k_tok_s": base.get("pp_tok_s"),
                      "pairs": result.get("pairs"), "noise_aa_decode": (result.get("noise") or {}).get("aa_gap")},
         "measured": {"decode_tok_s": chosen.get("decode_tok_s"), "pp4k_tok_s": chosen.get("pp_tok_s"),
-                     "pp_long_tok_s": chosen.get("pp_long_tok_s"),          # #5324: the long prompt's speed, apart from the 4K one
+                     "pp_long_tok_s": chosen.get("pp_long_tok_s"), "long_tokens": chosen.get("long_tokens"),
                      "vram_peak_mib": chosen.get("vram_used_mib"), "rss_peak_mib": chosen.get("rss_peak_mib"),
                      "pairs": result.get("pairs"), "faster_pairs": result.get("faster_pairs"),
                      "gain_pct": result.get("gain_pct"), "gain_decode_pct": result.get("gain_decode_pct"),

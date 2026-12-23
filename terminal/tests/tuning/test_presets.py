@@ -48,6 +48,23 @@ class StoreTest(unittest.TestCase):
         full = dict(self.choices, goal="speed")
         self.assertEqual(presets.default_name(full), "IQ3_S 128K – Full speed")
 
+    def test_expert_cache_is_replayed_only_for_the_measured_layout_and_reserves(self):
+        cfg = {**CFG, "ui_resource_profile": "speed", "gpu": [0, 1], "args": CFG["args"] + ["--expert-profile", "rank", "--vision"]}
+        ident = {**identity(), "memory_policy": presets.memory_policy(cfg)}
+        result = copy.deepcopy(RESULT)
+        result["settings"]["env"] = {tune_knobs.PIN: "0", tune_knobs.LEND: "80"}
+        self.make(ident=ident, result=result, choices=presets.choices_from_config(cfg))
+        out, info = presets.overlay(cfg, now=ident)
+        self.assertTrue(info["applied"])
+        self.assertEqual(out["env"], result["settings"]["env"])
+        self.assertIn("--vision", out["args"])
+        for change in ({"gpu": 1}, {"model_name": "other-quant"}, {"env": {tune_knobs.LEND: "50"}},
+                       {"env": {tune_knobs.PIN: "1"}}, {"env": {tune_knobs.HEADROOM: "7"}}):
+            altered = {**cfg, **change}
+            out, info = presets.overlay(altered, now={**ident, "memory_policy": presets.memory_policy(altered)})
+            self.assertFalse(info["applied"])
+            self.assertEqual(out, altered)
+
     def test_create_list_rename_delete(self):
         p = self.make()
         self.assertTrue(p["name"].startswith("IQ3_S 128K"))

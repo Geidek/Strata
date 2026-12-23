@@ -61,6 +61,14 @@ class Account(unittest.TestCase):
         self.assertIn("could not be measured", text)
         self.assertNotIn("args", text.lower())
 
+    def test_noise_retry_evidence_is_in_the_saved_account(self):
+        noise = {"base_runs": [45.3, 49.2, 44.5, 44.1], "aa_gap": 0.086, "threshold_pct": 17.2,
+                 "retry_tok_s": 44.7, "outlier_tok_s": 49.2, "recovered": True}
+        text = tune_report.build(result(outcome="default_confirmed", noise=noise, arms=[], skipped=[]))
+        self.assertIn("repeat at 44.7", text)
+        self.assertIn("one at 49.2", text)
+        self.assertIn("No setting gave a reliable gain", text)
+
 
 class SavedAndShown(unittest.TestCase):
     def test_saved_privately_and_read_again(self):

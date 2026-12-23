@@ -129,6 +129,43 @@ def parse_facts(text: str) -> dict[str, Any]:
     facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
     facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
     facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))
+
+    # This line is emitted only after the CUDA complement budget was actually cut. The
+    # preceding "WDDM shared segment" availability line alone is not a limitation.
+    facts["wddm_limited"] = bool(re.search(r"the complement is limited by the WDDM shared segment:", text, re.I))
+
+    # The serve line is the full number of slots borrowed by the prompt path. The
+    # FileExpertSource line is only the split-stage portion, so use it as a fallback.
+    lend = re.findall(
+        r"strata serve: lend sizing: the prompt path borrows (\d+) slots \(ring \d+ slots at chunk \d+\), "
+        r"(\d+) of them keep their experts in RAM too",
+        text,
+        re.I,
+    )
+    if not lend:
+        lend = re.findall(
+            r"FileExpertSource: the split stages lend (\d+) slots to the prompt path: "
+            r"(\d+) keep their experts in RAM too",
+            text,
+            re.I,
+        )
+    if lend:
+        facts["lend_slots"], facts["lend_backed"] = map(int, lend[-1])
+        facts["split_lend"] = "the split stages lend " in low or "strata serve: layer split: layers " in low
+
+    # Look for unbacked prompt slots or a spill to the file tier.
+    file_spill = bool(re.search(
+        r"the rest are read from the files|will read their experts from the pack|"
+        r"have no RAM copy: their experts are streamed from the model file",
+        low,
+    ))
+    # The budget wording is printed even when the last expert fits. Prefer
+    # measured file reads if the server provided its cumulative counter.
+    reads = re.findall(r"expert tiers: [^\n]*?files (\d+) blobs", low)
+    if reads:
+        file_spill = int(reads[-1]) > 0
+    if file_spill or lend or reads:
+        facts["expert_spill"] = file_spill or bool(lend and facts["lend_backed"] < facts["lend_slots"])
     return facts
 
 
