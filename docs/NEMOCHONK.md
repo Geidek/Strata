@@ -122,6 +122,26 @@ In Peer-Direct the primary card runs every dense layer, holds the KV cache, take
 
 ---
 
+### 4. Experimental overlap for a native CUDA pack
+
+For a `.strata` pack, look for `PEER-POOL (host-staged)` and `CPU experts` in the engine log.
+With that placement, set `NCX_PEER_OVERLAP=1` in the shell that starts a fresh engine to try the
+single-token schedule. It reads the router inputs already copied for the helper and queues the
+mixer and shared expert before waiting for the CPU results. The engine still combines every
+selected expert in the original order. Vision, multi-row prefill and direct transfers keep their
+existing paths. Omit the variable or set it to `0` for the default schedule.
+
+For a comparison, use the same prompt, GPU roles, context, Vision setting and memory budgets.
+`NCX_HT=1` logs host waits for router inputs and CPU jobs per MoE layer, averaged over 448
+single-row layers. For a separate diagnostic run, `NCX_PEER_TIME=1` with `NCX_NO_GRAPH=1`
+reports the main GPU's remaining wait for the helper in the last step at shutdown. These
+intervals can overlap. Compare total decode and prefill times separately.
+
+With CPU experts enabled, `NCX_CPU_ATOMIC_WAIT=1` makes the worker pool wake threads when
+their expert inputs or results are ready. The workers still spin briefly for short waits.
+This setting is experimental. It changes how threads wait and keeps the expert math and
+placement the same. Set it in the shell that starts Strata. Omit it for the default behavior.
+
 ## Verification & Quality Gates
 
 - **Unit tests (`nc_unit_test`)**: **33/33 suites PASS** across MXFP4, GDP Householder-3 + exact FP32 WY chunked prefill (`cos=1.0000000`), tiled `cp.async` + BF16 `mma.sync` MQA prefill (`cos=1.0000000`), DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, BF16/F16 prefill parity, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), `T<=6` fused Q8_1 epilogues (7 kernels, `0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), AVX2 `f32->bf16` Peer staging (`bad=0`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.81x` on RTX 3090), DSA Indexer WMMA TC (`2.95x`), Dense BF16 prefill cache, DSA KV quant parity, MTP speculative sampling, Tekken v15 normalization, HTTP UTF-8 JSON sanitization, and `mmproj` guard.
