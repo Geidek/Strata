@@ -47,6 +47,8 @@ def _next_step(r: dict[str, Any], name: str | None) -> str:
         return (f"'{name}' is applied at every start. See it with 'strata presets show', or go back with 'strata presets undo'." if name
                 else "The faster settings were not saved.")
     if outcome == "default_confirmed":
+        if r.get("reason_code") == "noise_limited":
+            return r["message"]
         if (r.get("noise") or {}).get("recovered"):
             return "Nothing was changed. No setting gave a reliable gain."
         return "Nothing was changed. Your settings are already the fastest of what was tried."

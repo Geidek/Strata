@@ -16,6 +16,7 @@ bit-exact run to run). Only ``exact`` is picked on its own; the others need the 
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -211,6 +212,65 @@ class Context:
     facts: dict[str, Any] = field(default_factory=dict)    # parsed from the base run's engine log
     engine_flags: Sequence[str] | None = None
     base_args: list[str] = field(default_factory=list)
+    fixed_env: set[str] = field(default_factory=set)
+    work_profile: bool = False
+
+
+HEADROOM = "STRATA_RESIDENT_HEADROOM_GIB"
+PIN = "STRATA_RESIDENT_PIN"
+LEND = "STRATA_SPLIT_LEND_RESERVE"
+CACHE_ENV = (HEADROOM, PIN, LEND)
+
+
+def cache_arms(ctx: Context, mode: str) -> list[Arm]:
+    """Compare storage policies only on a CUDA file-backed expert cache.
+
+    The three settings spend the same RAM budget. Compare complete policies
+    with the original, never compose independently measured winners.
+    """
+    f = ctx.facts
+    if (sys.platform != "win32" or ctx.backend != "cuda" or ctx.family != "flash-next"
+            or ctx.goal != "speed" or ctx.work_profile or "--expert-profile" not in ctx.base_args
+            or "--native" not in ctx.base_args or "--resident-cpu-experts" in ctx.base_args
+            or not f.get("cache_ram_ok", True)
+            or (f and not (f.get("resident_ram") and (f.get("expert_spill") or f.get("wddm_limited"))))):
+        return []
+    fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
+    split = (ctx.gpu_count == 2 and LEND not in fixed
+             and (not f or (f.get("split_lend") and f.get("lend_slots", 0) > 0)))
+    reserve = not ({HEADROOM, "STRATA_RAM_KEEP_GIB"} & fixed or
+                   {"--ram-keep-gib", "--resident-budget-gib"} & set(ctx.base_args))
+    gib = f.get("cache_headroom", 4)
+    head = {HEADROOM: str(gib)} if reserve and gib < 8 else {}
+    pageable = {} if PIN in fixed else {PIN: "0"}
+    arms = []
+
+    def add(name: str, label: str, env: dict[str, str]) -> None:
+        if env and not any(a.env == env for a in arms):
+            from strata_control.tune_machine import stable_hash
+            # Failure history uses the arm ID. A failed 4 GiB attempt must not
+            # suppress a later 6 GiB attempt or another context on the same trunk.
+            scope = stable_hash([ctx.base_args, ctx.gpu_count, env])
+            if HEADROOM in env:
+                label += f" ({env[HEADROOM]} GiB reserve)" if f else " (reserve chosen after warm-up)"
+            arms.append(Arm(f"cache_{name}_{scope}", label, "exact", env=env, classes=("A", "B", "C"), backends=("cuda",)))
+
+    if split:
+        add("balanced", "Balance prompt copies and expert RAM (80% priority)", {**head, **pageable, LEND: "80"})
+    if pageable:
+        add("pageable", "Use pageable expert RAM", {**head, **pageable})
+    add("reserve", "Adjust the expert RAM reserve", head)
+    if split:
+        add("half", "Reserve half the borrowed slots before filling expert RAM", {LEND: "50"})
+    if mode == "thorough":
+        add("pin", "Use pageable expert RAM at the original reserve", pageable)
+        if reserve and gib < 7:
+            more = max(6, gib + 1)
+            add("more", "Leave more room for other programs", {HEADROOM: str(more), **pageable})
+        if split:
+            add("decode", "Fill missing experts before prompt copies", {**head, **pageable, LEND: "0"})
+            add("lend", "Give 80% of borrowed slots priority at the original reserve", {LEND: "80"})
+    return arms
 
 
 def condition_holds(name: str, ctx: Context) -> bool:
@@ -415,15 +475,16 @@ def arm_flags() -> set[str]:
 def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None = None) -> tuple[list[PlannedArm], list[dict[str, str]]]:
     """The candidates for this machine in the order they are tried, and the ones left out with the reason.
 
-    Order: the machine's classes in order (6.2), each class's arms in the table order. Quick keeps the first ones the
-    time budget allows; thorough keeps all of them, flat knobs last."""
+    Order: the machine's classes in order (6.2), each class's arms in the table order.
+    The scheduler keeps the first ones that fit the time budget, including confirmation."""
     classes = machine_classes(ctx)
     base_flags = _flags_of(ctx.base_args)
     chosen: list[PlannedArm] = []
     skipped: list[dict[str, str]] = []
     seen: set[str] = set()
+    candidates = (*cache_arms(ctx, mode), *ARMS)
     for cls in classes:
-        for arm in ARMS:
+        for arm in candidates:
             if cls not in arm.classes or arm.id in seen:
                 continue
             seen.add(arm.id)

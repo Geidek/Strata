@@ -240,6 +240,8 @@ def tune_words(result: dict | None, code: int | None = None) -> tuple[str, str]:
         n = int(result["not_tried"])          # some candidates were never measured: "already fastest" would be untrue (#5122)
         return "some not tried", f"{n} setting{'s' if n != 1 else ''} could not be tried: not enough free memory"
     if out == "default_confirmed":
+        if result.get("reason_code") == "noise_limited":
+            return "no confirmed gain", result["message"]
         return "already fastest", "Your computer already runs at its best with the standard settings. Nothing needed changing."
     if out == "inconclusive":
         return "busy PC", ("The computer was too busy to tell a real gain from noise, so the standard settings run. "
@@ -3343,9 +3345,10 @@ class Runner:
         if not self.retune:
             if s.tuned_preset:
                 try:
-                    presets.find(s.tuned_preset)
-                    self.emit("tune", "This preset is already tuned for this computer. Add --retune to measure again.", 100)
-                    return
+                    saved = presets.find(s.tuned_preset)
+                    if self.config_path is None or presets.staleness(saved, presets.current_identity(read_config(self.config_path)))["state"] != "hard":
+                        self.emit("tune", "This preset is already tuned for this computer. Add --retune to measure again.", 100)
+                        return
                 except presets.PresetError:
                     pass
             elif s.tuned_at:                                 # measured before: the standard settings were already the fastest, nothing was saved
@@ -3399,7 +3402,7 @@ class Runner:
         preset = (result or {}).get("preset") or {}
         if preset.get("id"):
             s.tuned_preset, s.tuned_at = preset["id"], time.strftime("%Y-%m-%d")
-        elif result and result.get("outcome") == "default_confirmed":
+        elif result and result.get("outcome") == "default_confirmed" and result.get("reason_code") != "noise_limited":
             s.tuned_at = time.strftime("%Y-%m-%d")
         self.emit("tune", f"Tuning result: {word}. {sentence}", 100, level="info" if word in ("faster", "already fastest") else "warn", word=word)
 

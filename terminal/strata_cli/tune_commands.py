@@ -417,7 +417,7 @@ def auto(a: argparse.Namespace) -> int:
                               engine_sha=(identity.get("engine") or {}).get("sha256"))
     except OSError:
         pass
-    if result.outcome in ("improved", "default_confirmed") and not a.no_save:
+    if result.outcome in ("improved", "default_confirmed") and result.reason_code != "noise_limited" and not a.no_save:
         try:
             saved = presets.create(out, choices=choices, identity=identity, name=a.name, mode=a.mode)
         except presets.PresetError as e:

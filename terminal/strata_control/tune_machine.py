@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -69,7 +70,17 @@ def memory() -> dict[str, int | None]:
 
 def _run(argv: list[str], timeout: float = 10.0) -> str | None:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
+        except PermissionError:
+            if os.name != "nt":
+                return None
+            # Windows may refuse an anonymous pipe under the CLI's private file defaults.
+            # Losing both GPUs here would make a valid preset look like a hardware change.
+            with tempfile.TemporaryFile("w+t", errors="replace") as output:
+                subprocess.run(argv, stdout=output, stderr=subprocess.DEVNULL, timeout=timeout)
+                output.seek(0)
+                return output.read()
     except Exception:  # noqa: BLE001
         return None
 
