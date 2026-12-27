@@ -395,6 +395,16 @@ class DraftingDefaultNote(unittest.TestCase):
                 mock.patch.object(K, "_lead_card", return_value=card), \
                 mock.patch.object(K, "_ram_now", return_value=(64.0, 48.0)):
             got = K.engine_args(cfg, announce=False)
+            for cap in ("1", "2", "4", "0", "16"):
+                trial = K.engine_args({**cfg, "env": {"NCX_PIN_LIMIT_GIB": cap}}, announce=False)
+                expected = list(got)
+                if cap in ("1", "2", "4"):
+                    expected[expected.index("--ram-gib") + 1] = cap
+                self.assertEqual(trial, expected)
+            manual = [*base, "--peer-device", "1", "--peer-pool", "--ram-gib", "5"]
+            fixed = K.engine_args({**cfg, "args": manual, "user_args": manual[len(base):],
+                                   "env": {"NCX_PIN_LIMIT_GIB": "1"}}, announce=False)
+            self.assertEqual(fixed[fixed.index("--ram-gib") + 1], "5")
         self.assertEqual(got.count("--peer-device"), 1)
         self.assertEqual(got[got.index("--peer-device") + 1], "1")
         self.assertEqual(got.count("--peer-pool"), 1)

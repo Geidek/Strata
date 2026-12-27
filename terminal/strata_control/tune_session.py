@@ -133,13 +133,20 @@ def parse_facts(text: str) -> dict[str, Any]:
             facts["ncx_cpu_threads"], facts["ncx_cpu_admit"] = map(int, workers.groups())
             facts["ncx_cpu_caps"] = [int(policy[1]), int(policy[2])]
             facts["ncx_async_promo"] = policy[3] == "on"
+            promo = re.search(r"split miss policy:[^\n]*?promo_budget=(\d+)\b", low)
+            if promo:
+                facts["ncx_promo_budget"] = int(promo[1])
+            target = re.search(r"\[ncx\] cpu row target: (\d+) items per thread", low)
+            if target:
+                facts["ncx_cpu_items"] = int(target[1])
         facts["ncx_staged_pool"] = "[ncx] experts: peer-pool (host-staged)" in low
         facts["ncx_pascal"] = "-> class pascal," in low
-        # The NCX CPU picture reader keeps 6 GiB back when the pageable tier
-        # fills. A pinned tier uses a different budget and must not be tuned here.
-        pageable = re.search(r"pinned ram 0\.00 gib \+ pageable ram ([0-9]+(?:\.[0-9]+)?) gib", low)
+        # Confirm actual allocation after CUDA backoff, not just the requested budget.
+        tiers = re.search(r"pinned ram (\d+\.\d+) gib \+ pageable ram (\d+\.\d+) gib", low)
+        if tiers:
+            facts["ncx_pin_gib"], facts["ncx_pageable_gib"] = map(float, tiers.groups())
         facts["ncx_pageable_vision"] = bool("[ncx] vision encoder on cpu:" in low
-                                            and pageable and float(pageable[1]) > 0)
+                                            and tiers and float(tiers[1]) == 0 and float(tiers[2]) > 0)
     # Confirm the live boundary separately from the requested one. The auto
     # estimate precedes the final allocation and may have been revised.
     cuts = re.findall(r"strata serve: layer split: layers 0-(\d+) \(cuda0\), (\d+)-39 \(cuda1\), one hand-off per window", low)
@@ -650,6 +657,9 @@ class WorkerSession:
                     cenv.pop(k, None)
                 else:
                     cenv[k] = str(v)
+            # Never train the optional personal cache on synthetic benchmark prompts.
+            if cfg.get("family") == "nemochonk" or cfg.get("arch") == "nemochonk":
+                cenv["NCX_HISTORY_READ_ONLY"] = "1"
             cfg["env"] = cenv
             key = secrets.token_hex(16)
             port = _free_port()

@@ -19,6 +19,7 @@
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_pageable_history.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
@@ -387,8 +388,15 @@ public:
         bool done = false, ok = false;
     };
     PPReadPool() {
-        workers.reserve(4);
-        for (int i = 0; i < 4; ++i) workers.emplace_back([this] { run(); });
+        const char* setting = std::getenv("NCX_PP_READERS");
+        const int count = setting && std::string(setting) == "6" ? 6 : 4;
+        workers.reserve(count);
+        try {
+            for (int i = 0; i < count; ++i) workers.emplace_back([this] { run(); });
+        } catch (...) {
+            if (workers.empty()) throw;
+        }
+        if (setting) std::fprintf(stderr, "[ncx] prefill readers: %d\n", (int)workers.size());
     }
     ~PPReadPool() {
         { std::lock_guard<std::mutex> lock(mu); stopping = true; }
@@ -821,6 +829,7 @@ struct Engine {
     bool pool_heat = std::getenv("NCX_POOL_HEAT") != nullptr && std::atoi(std::getenv("NCX_POOL_HEAT")) != 0;  // opt-in heat-density bypass for GPU-copied misses (LRU + async_promo measured faster on 3070 & 5080)
     bool async_promo = std::getenv("NCX_ASYNC_PROMO") == nullptr || std::atoi(std::getenv("NCX_ASYNC_PROMO")) != 0;  // Qwen-Flash-Next style: compute misses on CPU in place, promote hot misses asynchronously on stc
     int heat_rows = 0;
+    PageableHistory ram_history;
     int cpu_max_pinned = 0, cpu_max_pageable = 4, promo_budget = 2;
     float admit_margin = std::getenv("NCX_ADMIT_MARGIN") ? (float)std::atof(std::getenv("NCX_ADMIT_MARGIN")) : 1.00f;
     std::vector<cudaEvent_t> ev_promo;
@@ -845,6 +854,7 @@ struct Engine {
     bool logged_peer_router = false;
     double peer_router_s = 0, peer_cpu_s = 0;
     int peer_layers = 0, peer_cpu_joins = 0;
+    int cpu_rows = 0, cpu_pack_rows = 0, gpu_miss_rows = 0;
     std::vector<uint8_t> peer_own1;
     int peer_expert_count = 0;
     double peer_share0 = -1, vram_cap1_gib = 0;
@@ -3107,6 +3117,11 @@ void Engine::setup_experts() {
             }
         }
         if (pageable_gib > 0.05 && std::isfinite(pageable_gib) && tier.pin_bytes < n4_local) {
+#if defined(_WIN32)
+            if (peer_pool && cpu_experts_on && !pack.is_gguf)
+                ram_history.start(pack.path, pack.size, pack.profile, total_experts, ram_order,
+                                  order.size() - std::min<size_t>(tier.nhot, order.size()), GetCurrentProcessId());
+#endif
             double req_gib = pageable_gib;
             for (int attempt = 0; attempt < 2 && req_gib > 0.05; ++attempt) {
                 try {
@@ -4542,6 +4557,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool staged_decode) {
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
         }
     }
+    if (T == 1) {
+        if (!cpu_list.empty()) ram_history.observe(base_g, cpu_list);
+        if (ht_on && peer_pool) {
+            cpu_rows += (int)cpu_list.size();
+            gpu_miss_rows += (int)missing.size();
+            for (int e : cpu_list) if (source_home(base_g + e) == HOME_PACK) ++cpu_pack_rows;
+        }
+    }
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
     // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
     const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
@@ -5424,8 +5447,10 @@ void Engine::forward(const int* ids, int T) {
                 }
                 if (staged_decode) finish_cpu_experts(T);
                 if (ht_on && peer_pool && T == 1 && ++peer_layers == 28 * 16) {
-                    std::fprintf(stderr, "[ht] peer pool: overlap=%d layers=%d cpu_joins=%d router_wait_us/layer=%.1f cpu_wait_us/layer=%.1f\n",
-                                 (int)staged_decode, peer_layers, peer_cpu_joins, peer_router_s * 1e6 / peer_layers, peer_cpu_s * 1e6 / peer_layers);
+                    std::fprintf(stderr, "[ht] peer pool: overlap=%d layers=%d cpu_joins=%d router_wait_us/layer=%.1f cpu_wait_us/layer=%.1f cpu_rows=%d pack_rows=%d gpu_misses=%d\n",
+                                 (int)staged_decode, peer_layers, peer_cpu_joins, peer_router_s * 1e6 / peer_layers, peer_cpu_s * 1e6 / peer_layers,
+                                 cpu_rows, cpu_pack_rows, gpu_miss_rows);
+                    cpu_rows = cpu_pack_rows = gpu_miss_rows = 0;
                     peer_layers = peer_cpu_joins = 0;
                     peer_router_s = peer_cpu_s = 0;
                 }

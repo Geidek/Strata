@@ -496,6 +496,12 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 if "--peer-pool" not in args:
                     args = [*args, "--peer-pool"]
                 gib = peer["experts_ram_gib"]
+                # This flag budgets only the locked arena. Let NCX size the
+                # pageable overflow from live availability after allocating it.
+                env = os.environ if environ is None else environ
+                cap = (cfg.get("env") or {}).get("NCX_PIN_LIMIT_GIB", env.get("NCX_PIN_LIMIT_GIB"))
+                if cap in ("1", "2", "4"):
+                    gib = min(gib, int(cap))
             else:
                 embd_ram = nemochonk_fit.embd_ram_gib(build)
                 gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),

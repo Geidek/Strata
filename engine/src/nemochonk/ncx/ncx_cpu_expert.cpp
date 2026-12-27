@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -418,7 +419,10 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
-    if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
+    if (const char* s = std::getenv("NCX_CPU_ITEMS")) {
+        I.items_per_thread = std::max(1, std::atoi(s));
+        std::fprintf(stderr, "[ncx] CPU row target: %d items per thread\n", I.items_per_thread);
+    }
     if (const char* s = std::getenv("NCX_CPU_ATOMIC_WAIT")) I.notify_wait = std::strcmp(s, "1") == 0;
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {

@@ -496,6 +496,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
+    // Keep a natural block boundary for repeated agent instructions below
+    // 4K. Reuse the bounded checkpoint LRU and the standard token/image checks.
+    const char* prefix_mode = std::getenv("NCX_PEER_PREFIX");
+    const bool early_prefix = prefix_cache && max_ckpts >= 6 && e.peer_pool &&
+        e.arch.cls == ncx::ArchClass::PASCAL && !e.pack.is_gguf &&
+        (prefix_mode ? std::string(prefix_mode) == "1" : (e.peer_overlap && e.peer_router));
     const bool conv_on = prefix_cache && conv_cache_mib > 0;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
@@ -863,6 +869,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             live_prompt_len = 0;
             cks.clear();
         }
+        if (e.ht_on && early_prefix && reused) std::fprintf(stderr, "[ht] peer prefix: resumed %d tokens\n", reused);
         live.insert(live.end(), ids.begin() + reused, ids.end());
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
@@ -1065,6 +1072,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            else if (early_prefix && !has_img && !mtp_live && o == T && o >= 512 && o <= 2048 &&
+                     n > o + 8 && n < 4096) {
+                add_ckpt();  // stores live[0:e.pos], no extra forward or split
+                if (e.ht_on) std::fprintf(stderr, "[ht] peer prefix: saved %d tokens\n", o);
+            }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -1231,6 +1243,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
         std::fflush(stdout);
+        e.ram_history.checkpoint();
     }
     rd.detach();
     return 0;

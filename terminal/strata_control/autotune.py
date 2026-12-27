@@ -423,14 +423,17 @@ class Tuner:
                     if (draft is not None and draft != tune_knobs._current(self.base_args, "--spec")
                             and str(eng.facts.get("qwen_spec")) != draft):
                         raise StartFailed("UNSUPPORTED", "the requested Qwen4 draft depth was not active")
-                if self.ctx.family == "nemochonk" and "NCX_CPU_EXPERTS" in env:
+                if self.ctx.family == "nemochonk":
                     from strata_control import tune_ncx
-                    if not tune_ncx.worker_policy_matches(eng.facts, int(env[tune_ncx.WORKERS])):
+                    if not tune_ncx.staged_policy_matches(eng.facts, env):
+                        raise StartFailed("UNSUPPORTED", "the requested Nano CPU or memory policy was not active")
+                    if tune_ncx.WORKERS in env and not tune_ncx.worker_policy_matches(eng.facts, int(env[tune_ncx.WORKERS])):
                         raise StartFailed("UNSUPPORTED", "the Nano worker count or expert placement was not active")
                 res = eng.measure(spec)
                 # Kernel and transfer selection may happen after startup.
                 # Require the engine's first-use message before scoring its run.
                 if res.status == "PASS":
+                    verify_nano_readers(eng, env)
                     for switch, marker in _FIRST_USE_MARKERS.items():
                         if env.get(switch) == "1" and marker not in eng.log_text():
                             raise StartFailed("UNSUPPORTED", f"the engine did not use {switch}")
@@ -629,7 +632,7 @@ class Tuner:
                 if metric(res, o.use):
                     self.speeds.append({"label": p.arm.label, "tok_s": round(float(metric(res, o.use)), 1)})
                 over = self._memory_overrun(res, base1)
-                if "NCX_RAM_KEEP_GIB" in p.env and (
+                if ("NCX_RAM_KEEP_GIB" in p.env or "NCX_PIN_LIMIT_GIB" in p.env) and (
                         res.min_avail_mib is None or res.min_avail_mib < o.min_free_ram_mib):
                     over = "the Nano expert cache left too little verified free RAM"
                 if "--layer-split" in p.args or any(k in p.env for k in tune_knobs.CACHE_ENV):
@@ -912,7 +915,8 @@ class Tuner:
     def _validated(self, rows: list[tuple[RunResult, RunResult]], env: dict[str, Any], spec: RequestSet, use: str,
                    *, split: bool = False) -> bool:
         """Require complete measurements before comparing prompt rates, including after a fresh start."""
-        if split:
+        from strata_control import tune_ncx
+        if split or tune_ncx.staged_trial(env):
             # Missing baseline rates would otherwise disappear from the paired ratios.
             for pair in rows:
                 if pair[1].min_avail_mib is None or pair[1].min_avail_mib < self.o.min_free_ram_mib:
@@ -1175,6 +1179,11 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)
 
+def verify_nano_readers(eng, env):
+    if env.get("NCX_PP_READERS") == "6" and "[ncx] prefill readers: 6" not in eng.log_text():
+        raise StartFailed("UNSUPPORTED", "six Nano prefill readers were not active")
+
+
 def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, ctx: tune_knobs.Context,
             engine_changed: bool = False, progress: Callable[[dict[str, Any]], None] | None = None,
             cancel: threading.Event | None = None, clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
@@ -1193,7 +1202,8 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
     args = tune_knobs.apply_to_argv(base_args, s.get("args") or {})
     env = dict(s.get("env") or {})
     spec = RequestSet(warmups=1, decodes=3, decode_tokens=200, pp_tokens=4096 if ctx.context_tokens >= 6000 else 1024, long_tokens=0)
-    cache = any(k in env for k in tune_knobs.CACHE_ENV)
+    from strata_control import tune_ncx
+    cache = tune_ncx.staged_trial(env) or any(k in env for k in tune_knobs.CACHE_ENV)
     if cache and stored.get("pp_long_tok_s") and stored.get("long_tokens"):
         spec.long_tokens = min(int(stored["long_tokens"]), 98304, int(0.8 * ctx.context_tokens))
     if ctx.backend == "sycl":
@@ -1206,7 +1216,14 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
         progress({"stage": "recheck", "message": label, "elapsed_s": round(clock() - t0)})
         try:
             with session.engine(a, e) as eng:
+                staged = tune_ncx.staged_trial(e)
+                if staged and not tune_ncx.staged_policy_matches(eng.facts, e):
+                    raise StartFailed("UNSUPPORTED", "the saved Nano scheduling policy was not active")
                 r = eng.measure(spec)
+                if staged and r.status == "PASS":
+                    verify_nano_readers(eng, e)
+                    if _FIRST_USE_MARKERS[tune_ncx.ROUTER] not in eng.log_text():
+                        raise StartFailed("UNSUPPORTED", "the Nano router schedule was not active")
         except StartFailed as ex:
             return RunResult(status=ex.status, reason=ex.reason)
         return r
