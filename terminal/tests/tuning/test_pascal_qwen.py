@@ -84,8 +84,9 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
         from strata_control import autotune
         from tests.tuning.stub_session import FakeClock, StubSession, flag
 
-        for actual, speed, expected in ((10, 70, False), (16, 55, False), (16, 70, True)):
-            with self.subTest(actual=actual, speed=speed):
+        for actual, speed, prompt, expected in ((10, 70, 1000, False), (16, 55, 1000, False),
+                                                (16, 70, 920, False), (16, 70, 1000, True)):
+            with self.subTest(actual=actual, speed=speed, prompt=prompt):
                 ctx = self._auto_ctx()
                 clock = FakeClock()
 
@@ -98,6 +99,7 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
                             yield eng
 
                 session = SplitSession(model=lambda args, env, tune: speed if flag(args, "--layer-split") else 60,
+                                       pp=lambda args, env: prompt if flag(args, "--layer-split") else 1000,
                                        facts=ctx.facts, clock=clock, noise=0)
                 opts = autotune.Options(allow_placement=True, per_request=False)
                 result = autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
@@ -107,5 +109,10 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
                     self.assertEqual(result.answers["class"], "placement")
                     self.assertEqual(result.faster_pairs, 2)
                     self.assertNotIn("--layer-split", ctx.base_args)
+                if prompt == 920:
+                    from strata_cli.launch.runner import tune_words
+                    word, detail = tune_words(vars(result))
+                    self.assertEqual(word, "kept current split")
+                    self.assertIn("8.0% slower", detail)
                 if actual != 16:
                     self.assertTrue(any(t["status"] == "UNSUPPORTED" for t in result.trials))

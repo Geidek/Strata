@@ -616,6 +616,7 @@ class Tuner:
         # ---- evaluate the candidates
         winners: list[ArmReport] = []
         noise_limited = False
+        split_tradeoff = ""
         for p in planned:
             rep = by_id[p.arm.id]
             rows = data[p.arm.id]
@@ -646,6 +647,11 @@ class Tuner:
                 if is_win(ratios, pps, threshold=threshold):
                     rep.won = True
                     winners.append(rep)
+                elif ("--layer-split" in p.args and um == "chat" and pps and statistics.median(pps) < 0.98
+                      and is_win(ratios, [], threshold=threshold)):
+                    split_tradeoff = (f"The alternative layer split generated tokens {100 * (statistics.median(ratios) - 1):.1f}% faster "
+                                      f"but read shorter prompts {100 * (1 - statistics.median(pps)):.1f}% slower. "
+                                      "Your current settings were kept.")
                 elif is_win(ratios, pps, threshold=1 + o.margin):
                     noise_limited = True
         r.arms = [a.to_dict() for a in arms]
@@ -742,7 +748,9 @@ class Tuner:
                     r.message = "One measurement was an outlier. The repeat confirmed your usual speed. No setting reliably improved it."
                 elif r.noise.get("noisy") and not r.not_tried:
                     r.message += " (The PC was busy while measuring, so a small gain could be hidden.)"
-                if noise_limited and not r.noise.get("recovered"):
+                if split_tradeoff and not r.not_tried:
+                    r.reason_code, r.message = "split_prompt_tradeoff", split_tradeoff
+                elif noise_limited and not r.noise.get("recovered"):
                     r.reason_code = "noise_limited"
                     r.message = (f"Speeds varied between starts. No gain cleared the {r.noise['threshold_pct']}% "
                                  "required to rule out that variation. Your settings were kept.")

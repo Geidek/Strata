@@ -240,6 +240,8 @@ def tune_words(result: dict | None, code: int | None = None) -> tuple[str, str]:
         n = int(result["not_tried"])          # some candidates were never measured: "already fastest" would be untrue (#5122)
         return "some not tried", f"{n} setting{'s' if n != 1 else ''} could not be tried: not enough free memory"
     if out == "default_confirmed":
+        if result.get("reason_code") == "split_prompt_tradeoff":
+            return "kept current split", result["message"]
         if result.get("reason_code") == "noise_limited":
             return "no confirmed gain", result["message"]
         return "already fastest", "Your computer already runs at its best with the standard settings. Nothing needed changing."
