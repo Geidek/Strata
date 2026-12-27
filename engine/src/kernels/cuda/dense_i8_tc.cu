@@ -7051,7 +7051,7 @@ bool verify_w8a8_enabled() {
 #endif
 
 bool dense_i8_tc_w8a8_prepare(int ggml_type, const void* weights, int n_in, int n_out, void* stream) {
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
     if (!verify_w8a8_enabled() || weights == nullptr || n_in < 512 || n_out < 512 || (n_in % 256) != 0) return false;
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ6_K) return false;
     int dev = 0;
@@ -7111,7 +7111,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if ((n_in % align_k) != 0) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
     if (verify_w8a8_enabled() && T >= 1 && T <= 32 && n_in >= 512 && n_out >= 512 && (n_in % 256) == 0 &&
         (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ6_K)) {
         int cur_dev = 0;
