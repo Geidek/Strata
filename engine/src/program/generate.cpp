@@ -12517,6 +12517,33 @@ int main(int argc, char** argv) {
     // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
     // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
     // blobs, and the quota is however many copies of every layer fit in it.
+    // A numeric --expert-cache budgets largest blobs. To repeat an auto-sized
+    // Qwen split, cap the actual pair counts instead. Keep all byte limits,
+    // residency checks and smaller retries, including on the second device.
+    int first_limit = 0, second_limit = 0;
+    if (auto_cache && native_pack && !o.expert_cache_per_layer && !profile.empty() &&
+        stages.size() == 1 && g.n_layers == 40 && g.n_expert == 256) {
+        const char* value = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_SLOT_LIMIT");
+        if (value && *value) {
+            const char* end = value + std::strlen(value);
+            auto count = [&](int& v, char sep) {
+                auto r = std::from_chars(value, end, v);
+                if (r.ec != std::errc{} || v <= 0) return false;
+                value = r.ptr;
+                if (!sep) return value == end;
+                return value < end && *value++ == sep;
+            };
+            int cut = 0, a = 0, b = 0;
+            if (count(cut, ':') && count(a, ':') && count(b, 0) && cut < 40 &&
+                cut == stages.front()->lb && a <= cut * 256 && b <= (40 - cut) * 256) {
+                first_limit = a;
+                second_limit = b;
+                std::fprintf(stderr, "strata generate: split slot limits %d:%d:%d\n", cut, a, b);
+            } else {
+                std::fprintf(stderr, "strata generate: ignoring invalid or mismatched split slot limits\n");
+            }
+        }
+    }
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
 #if defined(STRATA_HAVE_Q4S)
@@ -12582,6 +12609,7 @@ int main(int argc, char** argv) {
         // #8724: with auto the room is the device's free figure again, the GTT pool on an integrated GPU: keep the UMA sizing's bytes there
         const uint64_t cap = strata::core::native_cache_cap_bytes(auto_cache, budget, (uint64_t) free_room, uma_cache_cap_b);
         for (const auto& pr : profile) {
+            if (first_limit && sized_slots.size() >= (size_t) first_limit) break;
 #if defined(STRATA_HAVE_Q4S)
             const int64_t sb = lay.sk ? (int64_t) lay.blob_bytes(pr.first, pr.second) : (int64_t) nib::slot_bytes(pr.first);
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
@@ -13627,6 +13655,7 @@ int main(int argc, char** argv) {
         std::vector<int64_t> sized;
         int64_t used = 0;
         for (const auto& pr : st.profile) {
+            if (second_limit && sized.size() >= (size_t) second_limit) break;
 #if defined(STRATA_HAVE_Q4S)
             const int64_t sb = lay.sk ? (int64_t) lay.blob_bytes(pr.first, pr.second) : (int64_t) nib::slot_bytes(pr.first);
             const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride(sb, slot_guard)

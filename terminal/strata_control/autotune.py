@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from strata_control import engine_component, tune_knobs, tune_machine
+from strata_control import engine_component, tune_knobs, tune_machine, tune_pascal
 from strata_control.tune_session import RequestSet, RunResult, Session, StartFailed
 
 _FIRST_USE_MARKERS = {
@@ -215,6 +215,8 @@ class Tuner:
         self.base_env = dict(base_env)
         self.ctx = ctx
         self.ctx.fixed_env.update(base_env)
+        self._slot_trials = tune_pascal.slot_trials(ctx)
+        self._slot_limits: dict[str, str] = {}
         self.o = options.resolved()
         self.progress = progress or (lambda p: None)
         self.cancel = cancel or threading.Event()
@@ -418,8 +420,15 @@ class Tuner:
             entered.append(self.clock())
 
         point_time = 0.0
+        # Learn each cut on its first successful start. Never apply the
+        # baseline's counts to a candidate with a different layer boundary.
+        cut = tune_knobs._current(args, "--layer-split") or "auto"
+        if cut in self._slot_limits:
+            env = {**env, tune_pascal.SLOT_LIMIT: self._slot_limits[cut]}
         try:
             with self.session.engine(args, env, pre_start=pre_start) as eng:
+                if not tune_pascal.slots_match(eng.facts, env):
+                    raise StartFailed("SKIPPED", "the requested Qwen split and expert slots were not active")
                 if "--layer-split" in args and "--layer-split" not in self.base_args:
                     requested = args[args.index("--layer-split") + 1]
                     if str(eng.facts.get("qwen_cut")) != str(requested):
@@ -446,6 +455,15 @@ class Tuner:
                     refresh_memory = getattr(eng, "refresh_memory", None)
                     if refresh_memory is not None:
                         refresh_memory(res)
+                if (self._slot_trials and res.status == "PASS" and eng.facts.get("qwen_pascal")
+                        and eng.facts.get("split_lend") and eng.facts.get("qwen_slots")):
+                    live = eng.facts["qwen_slots"]
+                    if res.min_avail_mib is None or res.min_avail_mib < self.o.min_free_ram_mib:
+                        if cut in self._slot_limits or args != self.base_args or env:
+                            raise StartFailed("SKIPPED", "the Qwen slot comparison left too little verified free RAM")
+                    else:
+                        self._slot_limits.setdefault(cut, live)
+                        self._slot_limits.setdefault(str(eng.facts["qwen_cut"]), live)
         except StartFailed as e:
             res = RunResult(status=e.status, reason=e.reason)
         dt = self.clock() - (entered[0] if entered else t0)          # the run itself, not the waiting before it
@@ -860,6 +878,17 @@ class Tuner:
                     cls = row["answer"]
                 if row["key"] == key and row["answer"] != "exact":
                     fields.append(key)
+        # Only attach a pair that the chosen configuration actually replayed.
+        # It is placement metadata, never a reason to declare a win by itself.
+        if self._slot_trials and r.outcome == "improved" and final_pairs:
+            live = {c.facts.get("qwen_slots") for _, c in final_pairs}
+            if len(live) == 1:
+                limit = next(iter(live))
+                if limit and any(c.facts.get("qwen_slot_limit") == limit for _, c in final_pairs):
+                    chosen_env[tune_pascal.SLOT_LIMIT] = limit
+                    fields.append(tune_pascal.SLOT_LIMIT)
+                    if cls == "exact":
+                        cls = "placement"
         r.answers = {"class": cls, "fields": sorted(set(fields)), "default_repeatable": not tune_knobs.default_unsteady(self.ctx)}
         if final_pairs:
             fu = fu_final
@@ -1224,6 +1253,8 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
         progress({"stage": "recheck", "message": label, "elapsed_s": round(clock() - t0)})
         try:
             with session.engine(a, e) as eng:
+                if not tune_pascal.slots_match(eng.facts, e):
+                    raise StartFailed("UNSUPPORTED", "the saved Qwen expert slot counts were not active")
                 staged = tune_ncx.staged_trial(e)
                 if staged and not tune_ncx.staged_policy_matches(eng.facts, e):
                     raise StartFailed("UNSUPPORTED", "the saved Nano scheduling policy was not active")

@@ -11,6 +11,25 @@ if TYPE_CHECKING:
 
 
 SPLIT_COMMIT_ASYNC = "STRATA_SPLIT_COMMIT_ASYNC"
+SLOT_LIMIT = "STRATA_SPLIT_SLOT_LIMIT"
+
+
+def slot_trials(ctx: Context) -> bool:
+    from strata_control.qwen4_family import build_of_model_name
+    from strata_control.tune_knobs import _current
+
+    return ("split_slots" in ctx.capabilities and ctx.allow_placement and sys.platform == "win32"
+            and ctx.backend == "cuda" and ctx.family == "flash-next" and ctx.gpu_count == 2
+            and build_of_model_name(ctx.model_name) == "UD-Q4_K_XL" and not ctx.work_profile
+            and SLOT_LIMIT not in os.environ and SLOT_LIMIT not in {k.upper() for k in ctx.fixed_env}
+            and "--expert-profile" in ctx.base_args and _current(ctx.base_args, "--expert-cache") == "auto"
+            and not any(a.partition("=")[0] in ("--expert-cache-per-layer", "--batch", "--parallel",
+                                                 "--slots", "--split-device") for a in ctx.base_args))
+
+
+def slots_match(facts, env):
+    limit = env.get(SLOT_LIMIT)
+    return not limit or facts.get("qwen_slot_limit") == facts.get("qwen_slots") == limit
 
 
 def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
@@ -35,7 +54,7 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
     # while still allowing both GPUs to cache frequently used experts.
     kernel_args = {}
     costs = facts.get("qwen_ms_per_layer")
-    if (costs and ctx.goal == "speed" and not ctx.work_profile and facts.get("resident_ram")
+    if (costs and SLOT_LIMIT not in fixed and ctx.goal == "speed" and not ctx.work_profile and facts.get("resident_ram")
             and "--expert-profile" in ctx.base_args
             and not any(a.partition("=")[0] in ("--layer-split", "--split-skip-if-fits") for a in ctx.base_args)):
         live = facts["qwen_cut"]

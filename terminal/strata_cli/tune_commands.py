@@ -375,6 +375,8 @@ def auto(a: argparse.Namespace) -> int:
           and str(cfg.get("parallel") or 1) == "1" and "--ple-gguf" in ctx.base_args
           and tune_ncx.has_switches(exe, "STRATA_SPLIT_COMMIT_ASYNC")):
         ctx.capabilities = frozenset({"split_commit"})
+        if opts.allow_placement and tune_ncx.has_switches(exe, "STRATA_SPLIT_SLOT_LIMIT"):
+            ctx.capabilities |= {"split_slots"}
         if tune_ncx.has_switches(exe, "STRATA_PASCAL_GU128"):
             ctx.capabilities |= {"pascal_gu128"}
             if opts.mode == "thorough" and tune_ncx.has_switches(exe, "STRATA_PASCAL_DOWN512", "STRATA_PASCAL_VERIFY"):

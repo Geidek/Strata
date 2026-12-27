@@ -50,6 +50,16 @@ against that four-warp candidate. Each uses the same layer split.
 These trials need a first-use message. A saved result is checked again
 on recheck, including on an engine that lacks one of these paths.
 
+### Repeating a measured expert cache on two Pascal cards
+
+On Windows, placement tuning for UD-Q4_K_XL with automatic expert caching can remember
+the actual slot counts separately for each layer split. For example,
+`STRATA_SPLIT_SLOT_LIMIT=16:2447:2591` caps the two caches at 2447 and 2591
+slots for the split at layer 16. The normal memory budget still applies.
+If a retry allocates fewer slots, the tuner skips that comparison. Only a
+confirmed winner can carry the limits into a preset. Identical counts do
+not guarantee identical generated text.
+
 ## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
 Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.

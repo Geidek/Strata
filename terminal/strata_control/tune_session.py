@@ -153,6 +153,16 @@ def parse_facts(text: str) -> dict[str, Any]:
     if cuts and int(cuts[-1][0]) + 1 == int(cuts[-1][1]):
         facts["qwen_cut"] = int(cuts[-1][1])
         facts["qwen_pascal"] = "compute capability 6.1" in low
+        # The first auto estimate budgets largest blobs. Only these two lines
+        # carry the final per-device counts after allocation and backoff.
+        cut = facts["qwen_cut"]
+        first = re.findall(r"strata generate: expert cache (\d+) slots,", low)
+        second = re.findall(rf"layer split: cuda1 runs layers {cut}-39, expert cache (\d+) slots", low)
+        if first and second and 0 < int(first[-1]) <= cut * 256 and 0 < int(second[-1]) <= (40 - cut) * 256:
+            facts["qwen_slots"] = f"{cut}:{first[-1]}:{second[-1]}"
+        limits = re.findall(r"strata generate: split slot limits (\d+:\d+:\d+)", low)
+        if limits:
+            facts["qwen_slot_limit"] = limits[-1]
         if "layer split across 2 gpus: cuda0, then cuda1 (split auto)" in low and "compute capability 6.1" in low:
             costs = dict(re.findall(r"layer split auto: cuda([01]) [^\r\n]*?-> (\d+(?:\.\d+)?) ms per layer", low))
             if len(costs) == 2 and min(map(float, costs.values())) > 0:

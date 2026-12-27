@@ -231,6 +231,72 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
             allow_placement=True,
         )
 
+    def test_limit_needs_final_split_counts_and_engine_acknowledgement(self):
+        from strata_control.tune_session import parse_facts
+        log = """strata generate: split slot limits 16:2447:2591
+strata generate: expert cache 2447 slots, ready
+strata generate: layer split: CUDA1 runs layers 16-39, expert cache 2591 slots
+strata serve: layer split: layers 0-15 (CUDA0), 16-39 (CUDA1), one hand-off per window"""
+        env = {tune_pascal.SLOT_LIMIT: "16:2447:2591"}
+        self.assertTrue(tune_pascal.slots_match(parse_facts(log), env))
+        for changed in (log.replace("limits", "ignored"), log.replace("2447 slots", "2010 slots"),
+                        log.replace("16-39, expert", "17-39, expert"), log.replace("2591 slots", "9999 slots")):
+            self.assertFalse(tune_pascal.slots_match(parse_facts(changed), env))
+
+    def test_limit_is_learned_per_split_and_only_saved_after_confirmed_replay(self):
+        from contextlib import contextmanager
+        from strata_control import autotune
+        from tests.tuning.stub_session import FakeClock, StubSession, flag
+
+        key = tune_pascal.SLOT_LIMIT
+        base = self._xl_split_ctx()
+        ctx = replace(base, capabilities=frozenset({"split_slots"}), base_args=base.base_args + ["--expert-cache", "auto"])
+        self.assertTrue(tune_pascal.slot_trials(ctx))
+        for other in (base, replace(ctx, allow_placement=False), replace(ctx, fixed_env={key: "10:1:2"}),
+                      replace(ctx, base_args=ctx.base_args[:-1] + ["2200"]), replace(ctx, capabilities=frozenset())):
+            self.assertFalse(tune_pascal.slot_trials(other))
+
+        for mode in ("ok", "missing", "smaller", "low"):
+            clock = FakeClock()
+            seen = []
+            pairs = {10: "10:1800:2690", 12: "12:2000:2600", 16: "16:2447:2591", 18: "18:2450:2400"}
+
+            class SplitSession(StubSession):
+                @contextmanager
+                def engine(self, args, env, pre_start=None):
+                    with super().engine(args, env, pre_start) as eng:
+                        cut = int(flag(args, "--layer-split") or 10)
+                        limit = env.get(key)
+                        seen.append((cut, limit))
+                        eng.facts.update(qwen_cut=cut, qwen_slots=pairs[cut])
+                        measure = eng.measure
+
+                        def with_long_prompt(spec):
+                            run = measure(spec)
+                            run.pp_long_tok_s = 950
+                            return run
+
+                        eng.measure = with_long_prompt
+                        if limit:
+                            if cut != 16 or mode != "missing":
+                                eng.facts["qwen_slot_limit"] = limit
+                            if cut == 16 and mode == "smaller":
+                                eng.facts["qwen_slots"] = "16:2446:2591"
+                        yield eng
+
+            session = SplitSession(model=lambda args, env, tune: 70 if str(flag(args, "--layer-split")) == "16" else 60,
+                                   facts=ctx.facts, clock=clock, noise=0)
+            if mode == "low":
+                session.rss = lambda args, env: session.avail - 3408 if key in env and flag(args, "--layer-split") else 5000
+            opts = autotune.Options(allow_placement=True, per_request=False, min_free_ram_mib=3584)
+            r = autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
+                               system=session.system, total_ram_mib=32000, total_vram_mib=19000, quiet=lambda: None).run()
+            self.assertIn((16, None), seen)
+            self.assertIn((16, pairs[16]), seen)
+            self.assertTrue(all(limit is None or limit == pairs[cut] for cut, limit in seen))
+            self.assertEqual(r.settings["env"].get(key), pairs[16] if mode == "ok" else None, mode)
+            self.assertEqual(r.settings["args"], {"--layer-split": 16} if mode == "ok" else {}, mode)
+
     def _planned_split_cuts(self, ctx, mode="quick"):
         planned, _ = tune_knobs.plan_arms(ctx, mode=mode)
         return [p.args["--layer-split"] for p in planned
