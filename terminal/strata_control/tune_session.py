@@ -396,6 +396,14 @@ class WorkerEngine:
         if a is not None:
             self.min_avail = a if self.min_avail is None else min(self.min_avail, a)
 
+    def refresh_memory(self, res: RunResult) -> None:
+        """Include memory samples through the latest requests on this worker."""
+        self._sample_mem()
+        res.min_avail_mib = self.min_avail
+        peak = tune_engine_peak(self.proc.pid)
+        if peak is not None and (res.rss_peak_mib is None or peak > res.rss_peak_mib):
+            res.rss_peak_mib = peak
+
     def chat(self, prompt: str, max_tokens: int, tune: dict[str, Any] | None = None, timeout: float = 1800.0) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self.model, "stream": False, "max_tokens": max_tokens, "temperature": 0.0,
                                 "messages": [{"role": "user", "content": prompt}], "strata_checkpoint": False}
@@ -511,13 +519,12 @@ class WorkerEngine:
             res.pp_tok_s, res.ttft_s = warm["rate"], warm["ttft_s"]
         if spec.long_tokens:
             res.pp_long_tok_s = self.prompt_once(spec.long_tokens)["rate"]
-        res.rss_peak_mib = tune_engine_peak(self.proc.pid)
+        self.refresh_memory(res)
         used = tune_machine.gpu_used_mib()
         if used is not None:
             res.vram_used_mib = used
             if self.vram_before is not None:
                 res.vram_added_mib = used - self.vram_before
-        res.min_avail_mib = self.min_avail
         res.facts = dict(parse_facts(self.log_text()))
         res.wall_s = round(time.time() - t0, 1)
         return res

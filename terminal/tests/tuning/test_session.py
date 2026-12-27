@@ -3,12 +3,14 @@ engine's own clock)."""
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 from strata_control import tune_session
 from strata_control.tune_session import RequestSet, WorkerEngine, WorkerSession, parse_facts, failure_kind, make_prompt
@@ -95,6 +97,25 @@ class SessionTest(unittest.TestCase):
         self.assertNotEqual(s.chars_per_token, 0)
         text = make_prompt(1000, "abc", s.chars_per_token)
         self.assertIn("Reference abc.", text)
+
+
+class WorkerMemoryTest(unittest.TestCase):
+    def test_memory_refresh_keeps_the_lowest_availability_and_highest_rss(self):
+        spec = RequestSet(warmups=0, decodes=1, pp_tokens=0)
+        availability = [{"available_mib": mib} for mib in (8000, 8000, 3200, 8100, 8100)]
+        response = b'{"timings":{"predicted_n":200,"predicted_per_second":80}}'
+        session = WorkerSession(base_config={"args": []}, serve_dir=".", workdir=".")
+        with mock.patch.object(tune_session.loopback, "urlopen", side_effect=lambda *a, **k: io.BytesIO(response)), \
+                mock.patch.object(tune_session.tune_machine, "memory", side_effect=availability), \
+                mock.patch.object(tune_session, "tune_engine_peak", side_effect=[12000, 17000, None]), \
+                mock.patch.object(tune_session.tune_machine, "gpu_used_mib", return_value=None):
+            worker = WorkerEngine(session, FakeProc(), 1, "k", [], 0.0, None, lambda x: None)
+            res = worker.measure(spec)
+            self.assertEqual((res.min_avail_mib, res.rss_peak_mib), (8000, 12000))
+            worker.decode_once({"spec_min_p": 0.7})
+            worker.refresh_memory(res)
+            worker.refresh_memory(res)
+        self.assertEqual((res.min_avail_mib, res.rss_peak_mib), (3200, 17000))
 
 
 class ParsingTest(unittest.TestCase):

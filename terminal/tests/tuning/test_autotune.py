@@ -278,6 +278,45 @@ class ExpertCacheTest(unittest.TestCase):
                     self.assertEqual(result.settings["per_request"], {})  # slower on this cache
                     self.assertGreaterEqual(sum(e == self.balanced for _, e in session.runs), 2)
 
+    def test_dynamic_ram_reserve_is_preserved_in_cache_arms(self):
+        dynamic = tune_knobs.DYNAMIC_RESERVE
+        for configured, inherited in (({dynamic: "1"}, "0"), ({}, "1")):
+            with self.subTest(configured=configured), mock.patch.dict("os.environ", {dynamic: inherited}):
+                arms = tune_knobs.cache_arms(self.context(env=configured), "thorough")
+                self.assertTrue(arms)
+                self.assertTrue(all(tune_knobs.HEADROOM not in arm.env for arm in arms))
+        with mock.patch.dict("os.environ", {dynamic: "1"}):
+            arms = tune_knobs.cache_arms(self.context(env={dynamic: "0"}), "quick")
+            self.assertIn(self.balanced, [arm.env for arm in arms])
+
+    def test_cache_winner_is_rejected_if_per_request_points_use_too_much_ram(self):
+        def speed(args, env, tune=None):
+            return (55 if env == self.balanced else 50) * (1.1 if tune and tune.get("spec_min_p") == 0.7 else 1)
+
+        original = StubEngine.measure
+
+        def measure(engine, spec):
+            result = original(engine, spec)
+            result.pp_long_tok_s = 600
+            return result
+
+        def refresh_memory(engine, result):
+            # Only the per-request sweep on the winning cache goes below the floor.
+            if engine.env == self.balanced:
+                result.min_avail_mib = 3200
+                result.rss_peak_mib = 17000
+
+        with mock.patch.object(StubEngine, "measure", measure), \
+                mock.patch.object(StubEngine, "refresh_memory", refresh_memory, create=True):
+            _, _, result = run_tuner(speed, ctx=self.context(), opts=autotune.Options(budget_s=600), session_kw={
+                "facts": self.facts, "noise": 0.0, "avail": 20100})
+        trial = next(trial for trial in result.trials if trial["label"] == "confirm per-request")
+        self.assertEqual(trial["env"], self.balanced)
+        self.assertEqual(trial["min_avail_mib"], 3200)
+        self.assertEqual(trial["rss_peak_mib"], 17000)
+        self.assertEqual(result.outcome, "inconclusive")
+        self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
+
     def test_one_off_sweep_is_charged_once(self):
         def sweep(tuner, engine):
             tuner.clock.sleep(200)

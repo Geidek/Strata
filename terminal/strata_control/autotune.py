@@ -380,6 +380,9 @@ class Tuner:
                     start_points = self.clock()
                     points(eng)
                     point_time = self.clock() - start_points
+                    refresh_memory = getattr(eng, "refresh_memory", None)
+                    if refresh_memory is not None:
+                        refresh_memory(res)
         except StartFailed as e:
             res = RunResult(status=e.status, reason=e.reason)
         dt = self.clock() - (entered[0] if entered else t0)          # the run itself, not the waiting before it
@@ -1021,7 +1024,7 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
         allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args,
-        fixed_env=set(cfg.get("env") or {}), work_profile=cfg.get("ui_resource_profile") == "work")
+        fixed_env=dict(cfg.get("env") or {}), work_profile=cfg.get("ui_resource_profile") == "work")
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)

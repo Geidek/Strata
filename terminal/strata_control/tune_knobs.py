@@ -212,13 +212,14 @@ class Context:
     facts: dict[str, Any] = field(default_factory=dict)    # parsed from the base run's engine log
     engine_flags: Sequence[str] | None = None
     base_args: list[str] = field(default_factory=list)
-    fixed_env: set[str] = field(default_factory=set)
+    fixed_env: dict[str, Any] = field(default_factory=dict)
     work_profile: bool = False
 
 
 HEADROOM = "STRATA_RESIDENT_HEADROOM_GIB"
 PIN = "STRATA_RESIDENT_PIN"
 LEND = "STRATA_SPLIT_LEND_RESERVE"
+DYNAMIC_RESERVE = "STRATA_DYNAMIC_RAM_RESERVE"
 CACHE_ENV = (HEADROOM, PIN, LEND)
 
 
@@ -235,10 +236,11 @@ def cache_arms(ctx: Context, mode: str) -> list[Arm]:
             or not f.get("cache_ram_ok", True)
             or (f and not (f.get("resident_ram") and (f.get("expert_spill") or f.get("wddm_limited"))))):
         return []
-    fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
+    fixed = {**os.environ, **{name.upper(): value for name, value in ctx.fixed_env.items()}}
     split = (ctx.gpu_count == 2 and LEND not in fixed
              and (not f or (f.get("split_lend") and f.get("lend_slots", 0) > 0)))
-    reserve = not ({HEADROOM, "STRATA_RAM_KEEP_GIB"} & fixed or
+    # A generated fixed reserve would turn off the dynamic policy in the engine.
+    reserve = not (str(fixed.get(DYNAMIC_RESERVE)) == "1" or {HEADROOM, "STRATA_RAM_KEEP_GIB"} & fixed.keys() or
                    {"--ram-keep-gib", "--resident-budget-gib"} & set(ctx.base_args))
     gib = f.get("cache_headroom", 4)
     head = {HEADROOM: str(gib)} if reserve and gib < 8 else {}
