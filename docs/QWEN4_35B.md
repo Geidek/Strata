@@ -29,6 +29,14 @@ It leaves occupied buffers alone and falls back to the original upload when
 there is no spare buffer. The tuner only scores this trial if the engine
 actually staged an upload. This setting is off by default.
 
+For UD-Q4_K_XL on two Windows CUDA GPUs, Quick and Thorough can try
+`STRATA_PASCAL_GU128=1` when the running split reports compute capability 6.1.
+This opt-in path uses four warps per block for the Q4_K and Q5_K expert gate
+and up projections on sm_61. It keeps the down projection and KV format intact.
+The tuner pairs it with the estimated split when placement changes are allowed
+and available. Otherwise it keeps the current split. It requires a first-use
+message before scoring the run. Explicit kernel settings take precedence.
+
 ## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
 Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.

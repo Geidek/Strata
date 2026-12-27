@@ -43,7 +43,7 @@ class NanoTuning(TestCase):
         self.ctx.facts["ncx_staged_pool"] = False
         self.assertFalse(trials())
 
-    def test_only_score_upload_paths_seen_during_measurement(self):
+    def test_only_score_paths_seen_during_measurement(self):
         from contextlib import contextmanager
         from tests.tuning.stub_session import FakeClock, StubSession
 
@@ -54,7 +54,7 @@ class NanoTuning(TestCase):
                     eng.log_text = lambda: self.log
                     yield eng
 
-        for key, marker in autotune._UPLOAD_MARKERS.items():
+        for key, marker in autotune._FIRST_USE_MARKERS.items():
             for present in (False, True):
                 clock = FakeClock()
                 session = UploadSession(model=lambda *args: 20, clock=clock, noise=0)

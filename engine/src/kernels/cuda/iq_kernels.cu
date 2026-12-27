@@ -8,6 +8,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -7683,6 +7684,31 @@ bool gu_nt512() {
     return per_dev[dev] == 2;
 }
 
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+// Four warps cover a tile in eight row-pair passes. Only the Qwen4 K-quant
+// gate/up changes. The down projection and explicit NT512 policy stay independent.
+static bool pascal_gu128(const NativeExpertLayout& L) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_PASCAL_GU128");
+        return v && std::atoi(v) == 1 && !std::getenv("STRATA_GU_NT512");
+    }();
+    if (!enabled || L.n_embd != 2048 || L.n_ff != 512 || (L.gu_type != 12 && L.gu_type != 13)) return false;
+    static strata::core::PerDeviceFlag<> supported;
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && supported.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (major != 6 || minor != 1) return false;
+        std::fprintf(stderr, "strata: Pascal DP4A gate/up with 128 threads on CUDA%d\n", d);
+        return true;
+    });
+}
+#endif
+
 [[maybe_unused]] static bool kqp_sm120_dev() {
 #if !defined(__HIPCC__)
     static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
@@ -8343,7 +8369,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     const int32_t* STRATA_PDL_RESTRICT cold_idx = cold_idx_;
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    static_assert(NT == 256 || (NT == 512 && (!kHasGrid || TG == 21) && TG != 40));
+    // The epilogue needs one warp per entry in the tile.
+    constexpr bool pascal_tile = NT == 128 && (TG == 12 || TG == 13) && LNT == 4;
+    static_assert(pascal_tile || NT == 256 || (NT == 512 && (!kHasGrid || TG == 21) && TG != 40));
     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS/IQ3_S omit sign masks on wave32 HIP.
 #if STRATA_IQ_W32
@@ -8422,7 +8450,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
             int* dst = sx_raw + j * xb * 9;
-            if constexpr (NV64_SUB16 && TG != 40) {
+            if constexpr (pascal_tile || (NV64_SUB16 && TG != 40)) {
                 // 16-byte copies where both ends allow them (the destination row too: xb * 9 words a row)
                 if ((xb & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) dst & 15u) == 0) {
                     const int4* src4 = (const int4*) src;
@@ -9748,6 +9776,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
 #undef STRATA_GU_FUSED_PDL_256_COLD_S16
 #undef STRATA_GU_FUSED_PDL_512_COLD
+        } else
+#endif
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        if (pascal_gu128(L)) {
+            if (L.gu_type == 12)
+                launch_pdl(native_gu_fused_kernel<12, 128>, gl, dim3(128), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
+            else
+                launch_pdl(native_gu_fused_kernel<13, 128>, gl, dim3(128), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
         } else
 #endif
         if (nt512) {

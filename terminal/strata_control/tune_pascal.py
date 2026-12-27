@@ -33,6 +33,7 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
     # a cost-based boundary rounded to four layers, plus an intermediate
     # boundary when there is room. A smaller move may keep prompt throughput
     # while still allowing both GPUs to cache frequently used experts.
+    kernel_args = {}
     costs = facts.get("qwen_ms_per_layer")
     if (costs and ctx.goal == "speed" and not ctx.work_profile and facts.get("resident_ram")
             and "--expert-profile" in ctx.base_args
@@ -43,6 +44,8 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
         distance = abs(target - live)
         if 12 <= target <= 24 and 4 <= distance <= 8:
             cuts = [target]
+            if ctx.allow_placement:
+                kernel_args = {"--layer-split": target}
             # A four-layer grid can miss the cost estimate by two full
             # layers. Only spend the extra trial on an eligible XL split.
             refine = (ctx.allow_placement and ctx.use == "chat" and ctx.context_tokens >= 65536
@@ -78,6 +81,15 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
                 arms.append(Arm(f"qwen_split_at_{target}_bounce", f"Run {target} layers on the first GPU and stage expert uploads",
                                 "placement", {"--layer-split": target}, env={"STRATA_SPLIT_BOUNCE": "1"},
                                 classes=("A", "B", "C"), backends=("cuda",)))
+
+    # Pair the kernel with the same candidate cut as the ordinary XL split.
+    # A fixed split, or disabling placement trials, leaves the current cut alone.
+    if ("pascal_gu128" in ctx.capabilities and facts.get("qwen_pascal") and ctx.goal == "speed"
+            and build_of_model_name(ctx.model_name) == "UD-Q4_K_XL"
+            and not {"STRATA_GU_NT512", "STRATA_PASCAL_GU128", "STRATA_EXP_MODE"} & fixed):
+        arms.append(Arm("qwen_pascal_gu128", "Use 128 threads for Pascal DP4A gate and up projections",
+                        "placement" if kernel_args else "exact", kernel_args, env={"STRATA_PASCAL_GU128": "1"},
+                        classes=("A", "B", "C"), backends=("cuda",)))
 
     # The engine checks for presence of STRATA_COMMIT_SYNC, including an explicit "0".
     if facts.get("split_commit_supported") and not {SPLIT_COMMIT_ASYNC, "STRATA_COMMIT_SYNC"} & fixed:

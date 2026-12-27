@@ -300,6 +300,38 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
                 self.assertEqual(result.settings["args"], expected)
                 self.assertEqual(result.answers["fields"], sorted(expected))
 
+    def test_pascal_dp4a_keeps_manual_splits_and_respects_kernel_overrides(self):
+        ctx = replace(self._xl_split_ctx(), capabilities=frozenset({"pascal_gu128"}))
+
+        def kernels(c, mode="quick"):
+            return [p for p in tune_knobs.plan_arms(c, mode=mode)[0] if "STRATA_PASCAL_GU128" in p.env]
+
+        for mode in ("quick", "thorough"):
+            trial, = kernels(ctx, mode)
+            self.assertEqual(trial.args, {"--layer-split": 16})
+            self.assertEqual(trial.arm.answer, "placement")
+            self.assertEqual(trial.env, {"STRATA_PASCAL_GU128": "1"})
+        for fixed in (replace(ctx, allow_placement=False),
+                      replace(ctx, base_args=[*ctx.base_args, "--layer-split", "18"])):
+            trial, = kernels(fixed)
+            self.assertEqual(trial.args, {})
+            self.assertEqual(trial.arm.answer, "exact")
+        for key in ("STRATA_PASCAL_GU128", "STRATA_GU_NT512", "STRATA_EXP_MODE"):
+            self.assertFalse(kernels(replace(ctx, fixed_env={key: "0"})))
+            with mock.patch.dict(tune_pascal.os.environ, {key: "1"}):
+                self.assertFalse(kernels(ctx))
+        for excluded in (replace(ctx, capabilities=frozenset()), replace(ctx, model_name="qwen4-35b-a3b-iq4_xs"),
+                         replace(ctx, facts={**ctx.facts, "qwen_pascal": False}), replace(ctx, gpu_count=1),
+                         replace(ctx, backend="hip"), replace(ctx, goal="room")):
+            self.assertFalse(kernels(excluded))
+
+    def test_pascal_dp4a_preset_respects_a_later_manual_kernel_choice(self):
+        from strata_control import autotune, presets
+
+        self.assertIn("STRATA_PASCAL_GU128", autotune._FIRST_USE_MARKERS)
+        for key in ("STRATA_PASCAL_GU128", "STRATA_GU_NT512", "STRATA_EXP_MODE"):
+            self.assertNotEqual(presets.memory_policy({}), presets.memory_policy({"env": {key: "0"}}))
+
     def test_pageable_split_uploads_require_a_supported_thorough_run(self):
         from strata_control.tune_session import parse_facts
 

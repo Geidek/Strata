@@ -163,6 +163,12 @@ experts' descriptors. The CPU rows and GPU rows still meet at the same combine.
 The trial must run a layer that has both kinds of work. Explicit settings take
 precedence. Without a winner the original execution order stays in effect.
 
+For a single activation, the AVX2 workers process each group of eight E8P
+or S3_K vectors with fixed offsets. That lets the Windows compiler keep the
+two partial sums in registers. The floating-point activation format and the
+order of multiplication and accumulation stay the same. This runs as part of
+the existing AVX2 path, including the Compact pack.
+
 On a 12-thread PC with six AVX2 workers and a host-staged pool on two Pascal
 cards, Thorough can also measure eight workers alongside the same CPU wakeup
 and GPU overlap settings. It checks the engine log for both worker counts and
