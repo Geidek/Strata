@@ -58,6 +58,80 @@ class NanoTuning(TestCase):
         self.assertEqual((facts["qwen_spec"], facts["qwen_min_p"]), (3, 0.5))
         self.assertNotIn("qwen_spec", parse_facts(log + "\nengine started: strata.exe --serve --spec 2"))
 
+    def _run_ncx_tune(self, *, overlap_decode=(18.5, 18.9), wait_decode=(16.1, 16.4),
+                      overlap_pp=(112.9, 104.5), wait_pp=(108.4, 109.8), fixed_env=None):
+        from tests.tuning.stub_session import FakeClock, StubSession
+
+        ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(), system={"gpus": []})
+        ctx.facts = parse_facts(LOG)
+        ctx.capabilities = frozenset({"ncx"})
+        ctx.fixed_env.update(fixed_env or {})
+        clock = FakeClock()
+        samples = {
+            "base": ([15.9, 12.7, 14.3, 12.7], [104.7, 99.7, 105.8, 108.3]),
+            "overlap": (list(overlap_decode), list(overlap_pp)),
+            "wait": (list(wait_decode), list(wait_pp)),
+        }
+
+        class Measurements(StubSession):
+            @staticmethod
+            def group(env):
+                if env.get(tune_ncx.OVERLAP) == "1":
+                    return "overlap"
+                if env.get(tune_ncx.WAIT) == "1":
+                    return "wait"
+                return "base"
+
+            def __init__(self):
+                super().__init__(model=self.decode_rate, pp=self.prompt_rate, facts=ctx.facts,
+                                 noise=0, clock=clock, run_s=10.0)
+
+            def sample(self, env, column):
+                group = self.group(env)
+                index = sum(1 for _args, prior_env in self.runs if self.group(prior_env) == group) - 1
+                values = samples[group][column]
+                return values[min(index, len(values) - 1)]
+
+            def decode_rate(self, _args, env, _tune=None):
+                return self.sample(env, 0)
+
+            def prompt_rate(self, _args, env):
+                return self.sample(env, 1)
+
+        session = Measurements()
+        opts = autotune.Options(mode="quick", budget_s=1200, per_request=False, check_busy=False)
+        tuner = autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
+                               system=session.system, total_ram_mib=64000, total_vram_mib=19000, quiet=lambda: None)
+        return session, tuner.run()
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_overlapping_wait_wins_against_all_noisy_baselines(self):
+        session, result = self._run_ncx_tune()
+        self.assertEqual(result.outcome, "improved", result.notes)
+        self.assertEqual(result.settings["env"], {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1"})
+        self.assertEqual(result.noise["base_runs"], [15.9, 12.7, 14.3])
+        self.assertEqual(result.noise["ncx_clear_lead"]["min_gain_pct"], 16.4)
+        arms = {arm["id"]: arm for arm in result.arms}
+        self.assertTrue(arms["ncx_wait_overlap"]["won"])
+        self.assertFalse(arms["ncx_wait"]["won"])
+        self.assertFalse(any(trial["label"] == "noise retry baseline" for trial in result.trials))
+        self.assertEqual(len([run for run in session.runs if run[1].get(tune_ncx.OVERLAP) == "1"]), 2)
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_wait_alone_and_unclear_overlap_evidence_are_not_approved(self):
+        cases = (
+            ("wait alone", {tune_ncx.OVERLAP: "0"}, (18.5, 18.9), (112.9, 104.5)),
+            ("overlapping rates", {tune_ncx.WAIT: "0"}, (15.8, 16.0), (112.9, 104.5)),
+            ("small lead", {tune_ncx.WAIT: "0"}, (16.5, 16.6), (112.9, 104.5)),
+            ("inconsistent trials", {tune_ncx.WAIT: "0"}, (17.4, 18.8), (112.9, 104.5)),
+            ("prompt regression", {tune_ncx.WAIT: "0"}, (18.5, 18.9), (100.0, 95.0)),
+        )
+        for label, fixed_env, decode, pp in cases:
+            with self.subTest(case=label):
+                _session, result = self._run_ncx_tune(fixed_env=fixed_env, overlap_decode=decode, overlap_pp=pp)
+                self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
+                self.assertFalse(any(arm["won"] for arm in result.arms))
+
 
 class NanoServe(TestCase):
     def setUp(self):

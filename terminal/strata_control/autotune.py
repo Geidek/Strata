@@ -249,6 +249,38 @@ class Tuner:
     def _avg_run(self) -> float:
         return statistics.mean(self.run_times) if self.run_times else 150.0
 
+    def _ncx_clear_lead(self, arm: ArmReport, rows: list[tuple[RunResult, RunResult]],
+                        end: RunResult) -> dict[str, float] | None:
+        """A jittery baseline can still be separated from a stable, strictly faster scheduler.
+
+        Compare the slowest candidate with the fastest reference, including the final
+        drift check. Only consider fully paired, exact NCX scheduling changes after the
+        normal memory, prompt and margin checks. Never discard a slow observation.
+        """
+        ctx, o = self.ctx, self.o
+        if (ctx.family != "nemochonk" or ctx.backend != "cuda" or ctx.gpu_count != 2
+                or not all(ctx.facts.get(k) for k in ("ncx_pascal", "ncx_cpu", "ncx_staged_pool"))
+                or o.mode != "quick" or o.use != "chat" or o.goal != "speed" or o.confirm_pairs or o.concurrency != 1
+                or arm.answer != "exact" or arm.settings or not arm.env
+                or not set(arm.env) <= {"NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP"}
+                or len(rows) < 2 or len(self.base_runs) != len(rows) + 1):
+            return None
+        bases = [b for b, _ in rows] + [end]
+        trials = [c for _, c in rows]
+        for run in bases + trials:
+            if run.status != "PASS" or not all(v and math.isfinite(v) and v > 0
+                                               for v in (run.decode_tok_s, run.pp_tok_s)):
+                return None
+        fastest = max(b.decode_tok_s for b in bases)
+        slowest = min(c.decode_tok_s for c in trials)
+        variation = max(c.decode_tok_s for c in trials) / slowest - 1
+        margin = max(o.margin, 0.05, 2 * variation)
+        if variation > STAGE_GAP_NOISY or slowest / fastest < 1 + margin:
+            return None
+        return {"slowest_tok_s": round(slowest, 2), "fastest_base_tok_s": round(fastest, 2),
+                "min_gain_pct": round(100 * (slowest / fastest - 1), 1),
+                "required_pct": round(100 * margin, 1)}
+
     def _retry_noisy_baseline(self, spec: RequestSet, values: list[float]) -> bool:
         """Check one possible outlier only after the comparison found no winner.
 
@@ -616,6 +648,7 @@ class Tuner:
         # ---- evaluate the candidates
         winners: list[ArmReport] = []
         noise_limited = False
+        clear_leads: dict[str, dict[str, float]] = {}
         split_tradeoff = ""
         for p in planned:
             rep = by_id[p.arm.id]
@@ -654,6 +687,15 @@ class Tuner:
                                       "Your current settings were kept.")
                 elif is_win(ratios, pps, threshold=1 + o.margin):
                     noise_limited = True
+                    if r.noise["noisy"] and um == "chat":
+                        lead = self._ncx_clear_lead(rep, rows, end_base)
+                        if lead is not None:
+                            clear_leads[rep.id] = lead
+        if not winners and clear_leads:
+            strongest = max(clear_leads, key=lambda key: clear_leads[key]["min_gain_pct"])
+            by_id[strongest].won = True
+            winners.append(by_id[strongest])
+            r.noise["ncx_clear_lead"] = clear_leads[strongest]
         r.arms = [a.to_dict() for a in arms]
 
         if r.noise["noisy"] and not winners:

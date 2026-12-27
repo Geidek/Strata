@@ -31,6 +31,16 @@ def result(**kw):
 
 
 class Account(unittest.TestCase):
+    def test_noisy_ncx_report_uses_the_observed_ranges(self):
+        noise = {"threshold_pct": 40.3, "ncx_clear_lead": {
+            "slowest_tok_s": 18.5, "fastest_base_tok_s": 15.9, "min_gain_pct": 16.4, "required_pct": 5.0}}
+        text = tune_report.build(result(noise=noise))
+        self.assertIn("18.5 tok/s", text)
+        self.assertIn("15.9 tok/s", text)
+        self.assertIn("16.4%", text)
+        self.assertIn("at least 5.0%", text)
+        self.assertNotIn("+40.3%", text)
+
     def test_the_account_has_every_part(self):
         text = tune_report.build(result(), "IQ3_XXS 128K")
         self.assertEqual(text.splitlines(), [
