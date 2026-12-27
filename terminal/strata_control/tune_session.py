@@ -129,6 +129,60 @@ def parse_facts(text: str) -> dict[str, Any]:
     facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
     facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
     facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))
+
+    # This line is emitted only after the CUDA complement budget was actually cut. The
+    # preceding "WDDM shared segment" availability line alone is not a limitation.
+    facts["wddm_limited"] = bool(re.search(r"the complement is limited by the WDDM shared segment:", text, re.I))
+
+    # The serve line is the full number of slots borrowed by the prompt path. The
+    # FileExpertSource line is only the split-stage portion, so use it as a fallback.
+    lend = re.findall(
+        r"strata serve: lend sizing: the prompt path borrows (\d+) slots \(ring \d+ slots at chunk \d+\), "
+        r"(\d+) of them keep their experts in RAM too",
+        text,
+        re.I,
+    )
+    split = list(re.finditer(
+        r"FileExpertSource: the split stages lend (\d+) slots to the prompt path: "
+        r"(\d+) keep their experts in RAM too(?: \((\d+\.\d{2}) GiB\))?",
+        text,
+        re.I,
+    ))
+    if not lend and split:
+        lend = [split[-1].groups()[:2]]
+    if lend:
+        facts["lend_slots"], facts["lend_backed"] = map(int, lend[-1])
+        facts["split_lend"] = "the split stages lend " in low or "strata serve: layer split: layers " in low
+
+    if split:
+        budget = list(re.finditer(
+            r"FileExpertSource: RAM budget (\d+\.\d{2}) GiB: (\d+) of the (\d+\.\d{2}) GiB of experts "
+            r"the GPU cache does not hold, by profile rank; the rest are read from the files",
+            text,
+            re.I,
+        ))
+        offered, backed, copied = split[-1].groups()
+        if (budget and budget[-1].start() < split[-1].start() and copied
+                and 0 < int(offered) == int(backed) <= facts["lend_backed"] == facts["lend_slots"]):
+            total, held, experts = budget[-1].groups()
+            # The engine prints hundredths of a GiB. Keep the floor exact and leave room for rounding.
+            total, experts, copies = (int(value.replace(".", "")) for value in (total, experts, copied))
+            if min(total, int(held), experts, copies) > 0:
+                facts["split_fit_percent"] = min(100, 100 * max(0, total - experts - 2) // copies)
+
+    # Look for unbacked prompt slots or a spill to the file tier.
+    file_spill = bool(re.search(
+        r"the rest are read from the files|will read their experts from the pack|"
+        r"have no RAM copy: their experts are streamed from the model file",
+        low,
+    ))
+    # The budget wording is printed even when the last expert fits. Prefer
+    # measured file reads if the server provided its cumulative counter.
+    reads = re.findall(r"expert tiers: [^\n]*?files (\d+) blobs", low)
+    if reads:
+        file_spill = int(reads[-1]) > 0
+    if file_spill or lend or reads:
+        facts["expert_spill"] = file_spill or bool(lend and facts["lend_backed"] < facts["lend_slots"])
     return facts
 
 
@@ -359,6 +413,14 @@ class WorkerEngine:
         if a is not None:
             self.min_avail = a if self.min_avail is None else min(self.min_avail, a)
 
+    def refresh_memory(self, res: RunResult) -> None:
+        """Include memory samples through the latest requests on this worker."""
+        self._sample_mem()
+        res.min_avail_mib = self.min_avail
+        peak = tune_engine_peak(self.proc.pid)
+        if peak is not None and (res.rss_peak_mib is None or peak > res.rss_peak_mib):
+            res.rss_peak_mib = peak
+
     def chat(self, prompt: str, max_tokens: int, tune: dict[str, Any] | None = None, timeout: float = 1800.0) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self.model, "stream": False, "max_tokens": max_tokens, "temperature": 0.0,
                                 "messages": [{"role": "user", "content": prompt}], "strata_checkpoint": False}
@@ -474,13 +536,12 @@ class WorkerEngine:
             res.pp_tok_s, res.ttft_s = warm["rate"], warm["ttft_s"]
         if spec.long_tokens:
             res.pp_long_tok_s = self.prompt_once(spec.long_tokens)["rate"]
-        res.rss_peak_mib = tune_engine_peak(self.proc.pid)
+        self.refresh_memory(res)
         used = tune_machine.gpu_used_mib()
         if used is not None:
             res.vram_used_mib = used
             if self.vram_before is not None:
                 res.vram_added_mib = used - self.vram_before
-        res.min_avail_mib = self.min_avail
         res.facts = dict(parse_facts(self.log_text()))
         res.wall_s = round(time.time() - t0, 1)
         return res

@@ -32,9 +32,10 @@ async function startHost(t, { home, ws, harness = HARNESS } = {}) {
   let log = '';
   child.stdout.on('data', d => { log += d; }); child.stderr.on('data', d => { log += d; });
   const stop = async () => {
-    if (child.exitCode !== null) return;
-    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-    else child.kill('SIGTERM');
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const killedTree = process.platform === 'win32' &&
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }).status === 0;
+    if (!killedTree) child.kill('SIGTERM');
     await new Promise(r => child.once('exit', r));
   };
   t.after(stop);

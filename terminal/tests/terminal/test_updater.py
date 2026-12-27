@@ -18,7 +18,7 @@ from unittest import mock
 
 from strata_control import acquisition, engine_component as ec, feed as feedmod, preset_marks, signing, updater
 from strata_control.targets import host_platform
-from tests.terminal import update_fixture as fx
+from tests.terminal import stub_cuda, update_fixture as fx
 
 # each case names the engine family and the folder tag of the machine it runs on (see UpdaterCase.setUp)
 WINDOWS = os.name == "nt"
@@ -48,6 +48,8 @@ class UpdaterCase(unittest.TestCase):
             "FAKE_ENGINE_MARK": str(self.root / "ran.txt")})
         env.start()
         self.addCleanup(env.stop)
+        if self.family["backend"] == "cuda":
+            stub_cuda.install_windows_probe(self, self.root)
         for target, value in ((ec, "cuda_archs_present"), (ec, "nvidia_driver_version")):
             patch = mock.patch.object(target, value, return_value=["sm_86"] if value == "cuda_archs_present" else "610.47")
             patch.start()

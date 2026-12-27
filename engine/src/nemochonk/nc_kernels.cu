@@ -4951,6 +4951,12 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
 __device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#elif defined(_WIN32) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(STRATA_USE_HIP)
+    // Windows Pascal rejects the entire CUDA module if it contains system atomics
+    // (#10488). The mailbox has one writer, like the sm_61 path in ncx_peer.cu.
+    __threadfence_system();
+    *static_cast<volatile uint32_t*>(ptr) = val;
+    __threadfence_system();
 #else
     __threadfence_system();
     atomicExch_system(ptr, val);
@@ -5004,7 +5010,12 @@ __global__ void __launch_bounds__(256, 4) k_peer_copy_and_signal(
     __shared__ bool is_last_block;
     if (threadIdx.x == 0) {
         __threadfence_system();
-        int ticket = atomicAdd_system(d_blocks_finished, 1);
+#if defined(_WIN32) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(STRATA_USE_HIP)
+        // Only blocks on this GPU use the completion counter in its own VRAM.
+        const int ticket = atomicAdd(d_blocks_finished, 1);
+#else
+        const int ticket = atomicAdd_system(d_blocks_finished, 1);
+#endif
         is_last_block = (ticket == (int)gridDim.x - 1);
     }
     __syncthreads();

@@ -212,10 +212,15 @@ export function controlCallName(args) {
   return profile ? `${words.join(' ')} (profile ${profile})` : words.join(' ');
 }
 
-/** End one Control program with what it started: Windows takes the tree (taskkill /T), elsewhere it is asked to stop (SIGTERM) and, if it is still there two seconds later, ended (SIGKILL). */
+/** End one Control program. On Windows, try taskkill /T first and signal the child directly if it fails. Elsewhere, send SIGTERM and then SIGKILL if the child is still there after two seconds. */
 export function endChild(child) {
+  if (!child.pid || child.exitCode != null || child.signalCode != null) return;
   try {
-    if (process.platform === 'win32' && child.pid) { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }); return; }
+    if (process.platform === 'win32') {
+      const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
+      if (result.status !== 0 && child.exitCode == null && child.signalCode == null) child.kill('SIGTERM');
+      return;
+    }
     child.kill('SIGTERM');
     const later = setTimeout(() => { try { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); } catch { /* gone */ } }, 2000);
     later.unref?.();

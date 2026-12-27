@@ -20,6 +20,7 @@ from unittest import mock
 
 from strata_cli.cli import main
 from strata_control import components, engine_component as ec, profiles, runtime
+from tests.terminal import stub_cuda
 
 WINDOWS = os.name == "nt"
 MAC = components.host_platform().startswith("macos")
@@ -152,6 +153,7 @@ class ComponentStart(unittest.TestCase):
         for item in patches:
             item.start()
             self.addCleanup(item.stop)
+        stub_cuda.install_windows_probe(self, self.root)
         code, started = self._cli("runtime", "start", "--profile", "app", "--wait", "30", "--shutdown-timeout", "2")
         log = self.root / "runtime" / "app.server.log"
         self.assertEqual(code, 0, (started, log.read_text(errors="replace")[-1500:] if log.exists() else "no server log"))

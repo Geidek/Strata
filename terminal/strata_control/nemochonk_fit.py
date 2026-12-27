@@ -12,6 +12,8 @@ The engine flags are the ones `strata-nemochonk` really parses (engine/src/nemoc
 wants that the engine does not parse yet lives in ENGINE_FLAGS with the value None: it is NEVER written (a start with a flag the engine refuses is a failed start).  nc-cuda's engine fills them in
 (tier, slots, kv_host, dmtp5, tokenizer, gpu_plan) with one edit here.
 
+For native `.strata` starts, ncx instead accepts `--peer-device N --peer-pool` for a CUDA Helper whose static hot experts share a start with a dynamic expert pool on Main. `--vram-gib` caps Main, `--vram-gib1` caps Helper, and `--ram-gib` caps the pinned host tier.
+
 The memory numbers come from the pack's own plan code (nemochonk_file.cpp compute_dry_run_gpu_plan) and architecture doc: trunk 4.95 GiB; GDP state 15.09 MiB; DMTP5 300 MiB; scratch 256 MiB; driver
 headroom 256 MiB; the experts that miss the card go to pinned RAM (the free RAM less the Computer use reserve: 2 GiB, or a fifth of the RAM, or the person's own number; nemochonk_family.RAM_RESERVE_*), the rest is read from the SSD.  KV per token: the 8 DSA layers keep 640 B each in the pack's FP8
 (5120 B/token) and 1152 B in bf16; q8_0 / q4_0 are the ggml block sizes (34 / 18 bytes per 32 values) on the K and V (256 values each) plus the 128-byte indexer key: 672 B / 416 B per layer.  These are
@@ -146,11 +148,50 @@ def asymmetric_pair(gpus: list[dict]) -> dict | None:
     }
 
 
+def main_first_gpu_order(indices: list[int], roles: dict) -> list[int]:
+    """The CUDA-visible order for NemoChonk: its Main card must be CUDA logical GPU 0.
+
+    `indices` is the current chosen-card order. A valid explicit role map moves its single Main first,
+    keeps Helpers in their existing order, and drops Off cards. An incomplete, invalid, or non-unique
+    role map leaves the chosen-card order alone.
+    """
+    order: list[int] = []
+    for value in indices:
+        try:
+            i = int(value)
+        except (TypeError, ValueError):
+            return list(indices)
+        if i not in order:
+            order.append(i)
+    if not isinstance(roles, dict):
+        return order
+    parsed: dict[int, str] = {}
+    try:
+        parsed = {int(k): str(v).strip().lower() for k, v in roles.items()}
+    except (TypeError, ValueError):
+        return order
+    if any(v not in ("main", "helper", "off") for v in parsed.values()):
+        return order
+    mains = [i for i, role in parsed.items() if role == "main"]
+    if len(mains) != 1 or mains[0] not in order:
+        return order
+    main = mains[0]
+    active = []
+    for i in order:
+        role = parsed.get(i)
+        if role == "off":
+            continue
+        if role not in ("main", "helper"):
+            return order
+        active.append(i)
+    return [main, *(i for i in active if i != main)]
+
+
 #: The flags of `ncx` (nc-cuda's runtime that loads OUR `.strata` packs: engine/src/nemochonk/ncx/ncx_main.cu, `ncx serve --model PACK ...`, nc/cuda 5c9afea826).  A pack start is
-#:   --model PACK --ctx N   [--vision VISIONPACK --vision-mode cpu|gpu]   [--dmtp5 FILE]   [--peer-device N]   [--vram-gib X] [--ram-gib Y] [--cpu-experts N]
+#:   --model PACK --ctx N   [--vision VISIONPACK --vision-mode cpu|gpu]   [--dmtp5 FILE]   [--peer-device N [--peer-pool]]   [--vram-gib X] [--vram-gib1 Y] [--ram-gib Z] [--cpu-experts N]
 #: ncx plans the tiers, the KV and the experts by itself and ignores unknown flags silently, so NOTHING else is written (no --tier / --kv / --promote / --elastic / --gpus / --mtp* / --mmproj);
 #: `--prefix-cache 1` is its default and is left out.  The PR #10138 engine (ENGINE_FLAGS above) loads community GGUF / safetensors models; a pack never gets its flags.
-PACK_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "vision": "--vision", "vision_mode": "--vision-mode", "dmtp5": "--dmtp5", "peer_device": "--peer-device", "peer_auto": "--peer-auto",
+PACK_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "vision": "--vision", "vision_mode": "--vision-mode", "dmtp5": "--dmtp5", "peer_device": "--peer-device", "peer_auto": "--peer-auto", "peer_pool": "--peer-pool",
                      "vram_gib": "--vram-gib", "vram_gib1": "--vram-gib1", "ram_gib": "--ram-gib", "cpu_experts": "--cpu-experts", "prefix_cache": "--prefix-cache"}
 #: both sets, keyed by the kind of model file the start is for
 ENGINE_FLAGS_BY_KIND = {"gguf": ENGINE_FLAGS, "pack": PACK_ENGINE_FLAGS}
@@ -162,7 +203,7 @@ def engine_flags(model_path=None, kind: str | None = None) -> dict:
     return ENGINE_FLAGS_BY_KIND[k]
 
 
-def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None) -> list[str]:
+def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, peer_pool: bool = False, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None) -> list[str]:
     """The arguments of a pack start (PACK_ENGINE_FLAGS), in this order; each optional one only when it is given."""
     f = PACK_ENGINE_FLAGS
     a = [f["ctx"], str(int(ctx))]
@@ -174,6 +215,8 @@ def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, d
         a += [f["dmtp5"], str(dmtp5_path)]
     if peer_device is not None:
         a += [f["peer_device"], str(int(peer_device))]
+        if peer_pool:
+            a += [f["peer_pool"]]
     if vram_gib:
         a += [f["vram_gib"], f"{float(vram_gib):g}"]
     if vram_gib1:
@@ -415,7 +458,7 @@ def tier_flag(word) -> str:
 def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slots: int = 1, vision: bool = True, dmtp5=None, kv: str = F.DEFAULT_KV,
          tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None, vision_device_choice=None,
          backend: str = "cuda", profile=None, ram_reserve_gib: float | None = None, ram_available_gib: float | None = None, vram_reserve_gib: float | None = None,
-         card: dict | None = None, vision_hold: bool = False) -> dict:
+         card: dict | None = None, vision_hold: bool = False, preserve_card_order: bool = False) -> dict:
     """`card`: the lead card's dict (name, arch: its engine class decides the drafting default, nemochonk_family.draft_arch).  The placement of one start under the Computer use rule (nemochonk_family.RAM_RESERVE_*): `profile` "performance" (the default: all video memory to experts, the system keeps 2 GiB of RAM) or
     "work" (a fifth of the RAM stays free, no video memory held back); `ram_reserve_gib` the person's own RAM reserve (wins over both); `ram_available_gib` the free RAM now (default: the RAM less what an
     idle PC uses); `vram_reserve_gib` the person's "GPU memory for other apps" (the only video memory held back).  The placement of one start.  `cards`: the usable cards' video memory in GiB (empty: no card, the processor runs everything); `ram_gib`: the PC's RAM; `unified`: one memory pool (Strix Halo,
@@ -432,7 +475,10 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     ram = max(0.0, float(ram_gib or 0.0))
     warnings: list[str] = []
     experts = experts_gib(build)
-    used_cards = pick_cards(cards, unified)
+    if preserve_card_order and not unified:
+        used_cards = [float(c) for c in (cards or []) if c and float(c) > 0][:MAX_GPUS]
+    else:
+        used_cards = pick_cards(cards, unified)
     profile = F.resource_profile(profile)
     keep = F.ram_reserve_gib(profile, ram, ram_reserve_gib)                  # the RAM the system keeps (the person's number, else 2 GiB, else a fifth of the RAM)
     free_ram = F.free_ram_gib(ram, ram_available_gib)
@@ -457,7 +503,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         if vram_reserve_gib and not vram_budget_gib and used_cards:           # only the person's own "GPU memory for other apps" holds video memory back
             vram = max(0.0, vram - float(vram_reserve_gib))
         discrete = bool(used_cards)
-    card_gib = (float(vram_budget_gib) if vram_budget_gib else used_cards[0]) if discrete else None          # the CARD decides the drafting default (as the picture rule), not what the person keeps back
+    lead_gib = _vram_gib(card) if preserve_card_order and isinstance(card, dict) else 0.0
+    card_gib = (float(vram_budget_gib) if vram_budget_gib else (lead_gib if lead_gib > 0 else used_cards[0])) if discrete else None          # the lead CARD decides the drafting default (as the picture rule), not what the person keeps back
     word = dmtp5_word(dmtp5) if backend != "metal" else ("on" if str(dmtp5) == "on" else "off")
     use_dmtp5 = dmtp5_wanted(dmtp5, card_gib, unified, backend, card)
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
@@ -483,7 +530,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         fixed += vision_gib
     if discrete:
         per_fixed = fixed + kv_on_card
-        second = sum(c - SECOND_CARD_RESERVE_GIB for c in used_cards[1:])         # the second card holds experts only
+        second = sum(max(0.0, c - SECOND_CARD_RESERVE_GIB - (float(vram_reserve_gib or 0.0) if preserve_card_order else 0.0)) for c in used_cards[1:])         # the Helper holds experts only
         exp_vram = max(0.0, min(experts, (vram - per_fixed - F.ENGINE_VRAM_MARGIN_GIB) + max(0.0, second)))
         peak_exp_vram = max(0.0, min(experts, (vram - (fixed + kv_total) - F.ENGINE_VRAM_MARGIN_GIB) + max(0.0, second))) if elastic else exp_vram
         pinned = max(0.0, free_ram - keep - vision_ram)                       # the rest of the free RAM (less the reserve) holds the experts the card cannot (including those VMM evicts as elastic KV grows)
@@ -517,14 +564,14 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         # auto-drafting must never prevent a requested context from fitting when plain mode fits
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
-                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card)
+                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, preserve_card_order=preserve_card_order)
     if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
             and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
         # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
         # pool had filled it and the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19): its 1.9 GiB are kept out of the budget too (serve's --vram-gib)
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
-                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, vision_hold=True)
+                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, vision_hold=True, preserve_card_order=preserve_card_order)
     need_more = 0.0
     fits = True
     if discrete:
@@ -592,7 +639,7 @@ def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False
 
 def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", ctx: int = F.DEFAULT_CONTEXT, kv: str = F.DEFAULT_KV, tier: str = "auto", unified: bool = False, mac: bool = False,
                 vision: bool = True, vision_device_choice=None, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
-                ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None,
+                ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None, peer_pool: bool = False,
                 profile=None, ram_reserve_gib: float | None = None, ram_available_gib: float | None = None, vram_reserve_mib: float | None = None, card: dict | None = None) -> dict:
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
@@ -603,26 +650,49 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
         use = bool(want and dmtp5_path)
         return {**p, "args": metal_args(p["ctx"], dmtp5_path if use else None), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)",
                 "ram_needed_gb": round(p["vram_use_gib"], 1), "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": use, "dmtp5_planned": want, "mtp": use, "promote": 0}
-    cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
-    reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"
-    lead = card if isinstance(card, dict) else max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)      # `card`: the lead card (also carries UMA dedicated_gb / vram_gb)
-    p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
-             profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead)
     chosen_gpus = list(gpus or [])
+    requested_main_order = bool(peer_pool) and str(backend or "cuda").lower() == "cuda" and not unified
     if len(chosen_gpus) > MAX_GPUS:
-        chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
+        if requested_main_order:
+            helper = max(chosen_gpus[1:], key=_vram_gib, default=None)
+            chosen_gpus = [chosen_gpus[0], helper] if helper is not None else chosen_gpus[:1]
+        else:
+            chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
+    cuda_peer_requested = requested_main_order and len(chosen_gpus) == 2
+    # A role-selected pair is already ordered Main, Helper by its caller. The main card decides startup
+    # space and draft support; do not silently replace it with the higher-capacity helper.
+    planning_gpus = chosen_gpus if cuda_peer_requested else (gpus or [])
+    cards = [] if unified else [_vram_gib(g) for g in planning_gpus]
+    reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"
+    primary_gpu = chosen_gpus[0] if cuda_peer_requested else card
+    lead = primary_gpu if isinstance(primary_gpu, dict) else max((g for g in planning_gpus if isinstance(g, dict)), key=_vram_gib, default=None)
+    p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
+             profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead, preserve_card_order=cuda_peer_requested)
     asym = asymmetric_pair(chosen_gpus)
-    # ncx --peer-device (ncx_peer_engine.inc) is CUDA-only and fully VRAM-resident (no pool mode: exits 6 if 100 % of experts do not fit across both cards).
-    # Emit --peer-device ONLY when backend == "cuda" AND len(chosen_gpus) >= 2 AND p["tier"] == "vram"; otherwise fall back to single-GPU pool+RAM on the lead card (#10329).
-    use_peer = str(backend or "cuda").lower() == "cuda" and len(chosen_gpus) >= 2 and p["tier"] == "vram"
+    # ncx --peer-device is CUDA-only. `peer_pool=True` is supplied only for an explicitly selected
+    # Main+Helper pair; `--peer-pool` lets Main use a dynamic expert pool when the full expert set does not fit.
+    pool_plan = None
+    use_peer_pool = False
+    if cuda_peer_requested and tier_flag(tier) == "auto" and vram_budget_gib is None and ram_budget_gib is None and p["tier"] != "vram":
+        main_gib = _vram_gib(chosen_gpus[0])
+        if main_gib > 0:
+            pool_plan = plan(build, [main_gib], ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier="auto", unified=False, mac=False,
+                             disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice, profile=profile, ram_reserve_gib=ram_reserve_gib,
+                             ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=chosen_gpus[0], preserve_card_order=True)
+            use_peer_pool = bool(pool_plan["fits"])
+    use_peer = str(backend or "cuda").lower() == "cuda" and len(chosen_gpus) >= 2 and (p["tier"] == "vram" or use_peer_pool)
     peer = None
     peer_gpu = None
     if use_peer:
-        peer = asym["peer"] if asym else int(chosen_gpus[1].get("index", 1))
-        peer_gpu = next((g for g in chosen_gpus if int(g.get("index", -1)) == peer), chosen_gpus[1])
-        lead_gpu = next((g for g in chosen_gpus if g is not peer_gpu), chosen_gpus[0])
+        if cuda_peer_requested:
+            peer = 1                                      # NCX sees the ordered Main first and Helper second
+            peer_gpu, lead_gpu = chosen_gpus[1], chosen_gpus[0]
+        else:
+            peer = asym["peer"] if asym else int(chosen_gpus[1].get("index", 1))
+            peer_gpu = next((g for g in chosen_gpus if int(g.get("index", -1)) == peer), chosen_gpus[1])
+            lead_gpu = next((g for g in chosen_gpus if g is not peer_gpu), chosen_gpus[0])
     elif len(chosen_gpus) >= 2 and not unified:
-        lead_gpu = next((g for g in chosen_gpus if asym and int(g.get("index", -1)) == asym["primary"]), None) or max(chosen_gpus, key=_vram_gib)
+        lead_gpu = chosen_gpus[0] if cuda_peer_requested else (next((g for g in chosen_gpus if asym and int(g.get("index", -1)) == asym["primary"]), None) or max(chosen_gpus, key=_vram_gib))
         chosen_gpus = [lead_gpu]
         cards = [_vram_gib(lead_gpu)]
         p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib,
@@ -630,6 +700,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
         p["warnings"] = list(p["warnings"]) + [
             "Multi-GPU peer mode is CUDA-only; using the lead card with RAM offload instead."
             if str(backend or "cuda").lower() != "cuda" else
+            "The selected main card cannot start this context with a peer pool; using the main card with RAM offload instead."
+            if cuda_peer_requested and tier_flag(tier) == "auto" else
             "Multi-GPU peer mode requires both cards to hold all experts in video memory; using the lead card with RAM offload instead."
         ]
     else:
@@ -649,13 +721,23 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     peer_gib = _vram_gib(peer_gpu) if peer_gpu is not None else (cards[1] if len(cards) > 1 else 0.0)
     cap = vram_budget_gib or (F.vram_cap_gib(lead_gib, vram_reserve_mib, hold) if cards else None)
     cap1 = F.vram_cap_gib(peer_gib, vram_reserve_mib) if peer is not None and peer_gib > 0 else None
-    ram_arg = ram_budget_gib or (p["ram_budget_gib"] if cards and not unified else None)
+    ram_arg = ram_budget_gib or ((p["experts_ram_gib"] if use_peer_pool else p["ram_budget_gib"]) if cards and not unified else None)
     args = pack_args(p["ctx"], vision_path=vision_path if show_vision else None, vision_device=p["vision_device"] if show_vision else None, dmtp5_path=dmtp5_path if use_dmtp5 else None,
-                     peer_device=peer, vram_gib=vram_budget_gib, cpu_experts=cpu_threads)
+                     peer_device=peer, peer_pool=use_peer_pool, vram_gib=vram_budget_gib, cpu_experts=cpu_threads)
     # the run config carries no RAM figure of its own: serve makes `--ram-gib` (and the person's `--vram-gib`) at EVERY start from the RAM that is free then (serve/nemochonk_kind.memory_args); these are the
     # flags a start on this PC would add now (the plan and `strata launch --plan` show them)
     memory_args = [x for pair in ((f["vram_gib"], f"{cap:g}") if cap and not vram_budget_gib else (), (f["vram_gib1"], f"{cap1:g}") if cap1 else (), (f["ram_gib"], f"{float(ram_arg):g}") if ram_arg is not None else ()) for x in pair]
-    out = {**p, "args": args, "memory_args": memory_args, "mode": pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
+    mode = "peer_pool" if use_peer_pool else pn["mode"]
+    note = ("CUDA peer pool: Main keeps the model state; Helper holds hot experts; remaining experts use Main VRAM, RAM or SSD."
+            if use_peer_pool else pn["note"])
+    if use_peer_pool:
+        host_need = max(0.0, float(p["experts_gib"]) - float(p["experts_vram_gib"])) + float(p.get("vision_ram_gib") or 0.0)
+        host_room = max(0.0, float(p.get("ram_budget_gib") or 0.0))
+        ram_needed = round(host_need, 1)
+        ram_ok = host_room >= host_need * 0.9
+    else:
+        ram_needed, ram_ok = pn["ram_needed_gb"], pn["ram_ok"]
+    out = {**p, "args": args, "memory_args": memory_args, "mode": mode, "note": note, "ram_needed_gb": ram_needed, "ram_ok": ram_ok, "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
     out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
     out["engine"] = "ncx"
     return out

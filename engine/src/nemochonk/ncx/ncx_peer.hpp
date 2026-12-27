@@ -61,6 +61,8 @@ public:
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
     void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // Host-staged pool only. Read one decode row after dispatch and before the next dispatch.
+    void read_staged_row(int32_t* ids, uint16_t* latent) const;
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);

@@ -11,6 +11,7 @@ using strata::prefill::loan_rules::tail_layout;
 using strata::prefill::loan_rules::segment_tail;
 using strata::prefill::loan_rules::reuse_ok;
 using strata::prefill::loan_rules::next_tail;
+using strata::prefill::loan_rules::backed_chunk;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
@@ -57,6 +58,51 @@ int main() {
     // empty or negative requests are passed through
     CHECK(walk_chunk(0, 256, 1024) == 256 && walk_chunk(10, 0, 1024) == 0);
     static_assert(walk_chunk(999, 1024, 1024) == 1023, "constexpr");
+
+    // ---- backed chunks: only shrink when a smaller grid fits the spare slots
+    // Model a 4,096-token loan of 881 slots with 491 RAM copies. The smaller needs are synthetic.
+    const auto example_slots = [](int64_t chunk) {
+        if (chunk == 4096) return int64_t{881};
+        if (chunk == 2304) return int64_t{524};
+        if (chunk == 2048) return int64_t{491};
+        return int64_t{700};
+    };
+    CHECK(backed_chunk(4096, 524, example_slots) == 2304);
+    CHECK(backed_chunk(4096, 491, example_slots) == 2048);
+    CHECK(backed_chunk(4096, 490, example_slots) == 4096);
+
+    const auto ten_slots = [](int64_t) { return int64_t{10}; };
+    CHECK(backed_chunk(2048, 10, ten_slots) == 2048);
+    CHECK(backed_chunk(4096, 0, ten_slots) == 4096);
+    CHECK(backed_chunk(4096, -1, ten_slots) == 4096);
+    CHECK(backed_chunk(4096, 10, ten_slots) == 4096);          // already covered
+    CHECK(backed_chunk(4096, 10, [](int64_t) { return int64_t{0}; }) == 4096);
+    CHECK(backed_chunk(4096, 10, [](int64_t) { return int64_t{-1}; }) == 4096);
+
+    const auto no_fit = [](int64_t chunk) {
+        return chunk == 2048 ? int64_t{0} : int64_t{51};
+    };
+    CHECK(backed_chunk(4096, 50, no_fit) == 4096);             // no smaller positive need is covered
+
+    const auto non_monotonic = [](int64_t chunk) {
+        if (chunk == 4096) return int64_t{90};
+        if (chunk == 3840) return int64_t{60};
+        if (chunk == 3584) return int64_t{40};
+        if (chunk == 3328) return int64_t{55};
+        if (chunk == 3072) return int64_t{30};
+        return int64_t{70};
+    };
+    CHECK(backed_chunk(4096, 50, non_monotonic) == 3584);     // continue after a larger candidate fails
+
+    const int64_t unaligned_cap = 4351;
+    int64_t first_candidate = 0;
+    const auto unaligned_slots = [&first_candidate, unaligned_cap](int64_t chunk) {
+        if (chunk == unaligned_cap) return int64_t{80};
+        if (first_candidate == 0) first_candidate = chunk;
+        return chunk == 4096 ? int64_t{40} : int64_t{100};
+    };
+    CHECK(backed_chunk(unaligned_cap, 40, unaligned_slots) == 4096);
+    CHECK(first_candidate == 4096);                            // largest 256-grid value below the cap
 
     // ---- the tail of a lent fused layout (tail_need / tail_layout / segment_tail / reuse_ok)
     // one chunk at or above the floor: no MMQ rows at all

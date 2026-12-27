@@ -380,14 +380,15 @@ class RefusalsAndOffline(Base):
         argv = ["setup.py", "--family", "qwen35-test", "--model", "UD-Q4", "--feed", feed, "--check"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(self.setup, "feed_engine_families", lambda: {"qwen4exp", "qwen35moe"}), \
                 mock.patch.object(self.setup.sys, "platform", LINUX_PC), \
-                mock.patch.object(self.setup, "gather_hardware", side_effect=SystemExit(77), create=True), contextlib.redirect_stdout(io.StringIO()):
-            try:
-                self.setup.main()
-            except SystemExit:
-                pass
-            except Exception:                                                            # noqa: BLE001 - the hardware step is not under test
-                pass
-        self.assertIn("qwen35-test", self.setup.OWN_PATH_FAMILIES)                       # argparse got past --family / --model
+                mock.patch.object(self.setup, "installed_configs", return_value=[]), \
+                mock.patch.object(self.setup, "data_folder_for", side_effect=SystemExit(77)) as after_parse, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            self.setup.main()
+        self.assertEqual(stop.exception.code, 77)
+        after_parse.assert_called_once()
+        args = after_parse.call_args.args[0]
+        self.assertEqual((args.family, args.model, args.check), ("qwen35-test", "UD-Q4", True))
+        self.assertIn("qwen35-test", self.setup.OWN_PATH_FAMILIES)
 
     def test_offline_the_last_verified_list_is_what_the_tables_get(self):
         feed = self.signed_feed("f", 7, [flash_next()])
@@ -431,14 +432,20 @@ class TerminalAndApp(Base):
         with self.ling32_released(True):
             s, rows = self.table()
         ref = fresh_setup("setup_reference")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES])      # 0.2.26: Qwen4-35B-A3B is released too, last
+        self.assertEqual([r["family"] for r in rows], [
+            *ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES,
+            *ref.LING32_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES, *ref.GLIMMER_FAMILIES,
+        ])
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_without_a_list_and_with_ling_unreleased_the_table_is_without_it(self):
         with self.ling32_released(False):
             s, rows = self.table()
         ref = fresh_setup("setup_reference_unreleased")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES])      # Ling unreleased, Qwen4 released (0.2.26): Qwen4 is in the table
+        self.assertEqual([r["family"] for r in rows], [
+            *ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES,
+            *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES, *ref.GLIMMER_FAMILIES,
+        ])
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_a_cached_list_adds_its_sizes_after_the_built_in_ones_and_hides_what_cannot_run(self):

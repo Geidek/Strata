@@ -21,8 +21,10 @@ async function start(t, { user, home }) {
   const child = spawn(process.execPath, [join(HOST_DIR, 'server', 'index.mjs')], { cwd: HOST_DIR, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let log = ''; child.stdout.on('data', d => { log += d; }); child.stderr.on('data', d => { log += d; });
   t.after(async () => {
-    if (child.exitCode !== null) return;
-    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }); else child.kill('SIGTERM');
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const killedTree = process.platform === 'win32' &&
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }).status === 0;
+    if (!killedTree) child.kill('SIGTERM');
     await new Promise(r => child.once('exit', r));
   });
   const base = `http://127.0.0.1:${port}`;

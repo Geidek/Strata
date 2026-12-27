@@ -3,12 +3,14 @@ engine's own clock)."""
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 from strata_control import tune_session
 from strata_control.tune_session import RequestSet, WorkerEngine, WorkerSession, parse_facts, failure_kind, make_prompt
@@ -97,6 +99,25 @@ class SessionTest(unittest.TestCase):
         self.assertIn("Reference abc.", text)
 
 
+class WorkerMemoryTest(unittest.TestCase):
+    def test_memory_refresh_keeps_the_lowest_availability_and_highest_rss(self):
+        spec = RequestSet(warmups=0, decodes=1, pp_tokens=0)
+        availability = [{"available_mib": mib} for mib in (8000, 8000, 3200, 8100, 8100)]
+        response = b'{"timings":{"predicted_n":200,"predicted_per_second":80}}'
+        session = WorkerSession(base_config={"args": []}, serve_dir=".", workdir=".")
+        with mock.patch.object(tune_session.loopback, "urlopen", side_effect=lambda *a, **k: io.BytesIO(response)), \
+                mock.patch.object(tune_session.tune_machine, "memory", side_effect=availability), \
+                mock.patch.object(tune_session, "tune_engine_peak", side_effect=[12000, 17000, None]), \
+                mock.patch.object(tune_session.tune_machine, "gpu_used_mib", return_value=None):
+            worker = WorkerEngine(session, FakeProc(), 1, "k", [], 0.0, None, lambda x: None)
+            res = worker.measure(spec)
+            self.assertEqual((res.min_avail_mib, res.rss_peak_mib), (8000, 12000))
+            worker.decode_once({"spec_min_p": 0.7})
+            worker.refresh_memory(res)
+            worker.refresh_memory(res)
+        self.assertEqual((res.min_avail_mib, res.rss_peak_mib), (3200, 17000))
+
+
 class ParsingTest(unittest.TestCase):
     def test_failure_kinds(self):
         self.assertEqual(failure_kind("error: unknown argument: --adapt-min-gain\nusage...", 2)[0], "UNSUPPORTED")
@@ -126,6 +147,41 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(f["workers"], 6)
         self.assertTrue(f["hybrid_experts"])
         self.assertTrue(parse_facts("resident RAM mode on")["resident_ram"])
+
+    def test_cuda_wddm_and_prompt_lend_facts(self):
+        facts = parse_facts(
+            "FileExpertSource: WDDM shared segment: 13.50 GiB left on the tightest GPU\n"
+            "FileExpertSource: the complement is limited by the WDDM shared segment: 13.50 -> 11.16 GiB\n"
+            "strata serve: lend sizing: the prompt path borrows 1627 slots (ring 96 slots at chunk 4096), "
+            "1627 of them keep their experts in RAM too\n"
+            "FileExpertSource: the split stages lend 1627 slots to the prompt path: "
+            "1627 keep their experts in RAM too (3.04 GiB)\n"
+        )
+        self.assertTrue(facts["wddm_limited"])
+        self.assertTrue(facts["split_lend"])
+        self.assertEqual(facts["lend_slots"], 1627)
+        self.assertEqual(facts["lend_backed"], 1627)
+        self.assertFalse(facts["expert_spill"])
+
+    def test_unbacked_stage_lends_and_file_tier_report_mark_expert_spill(self):
+        stage_facts = parse_facts(
+            "FileExpertSource: WDDM shared segment: 13.50 GiB left on the tightest GPU\n"
+            "FileExpertSource: the split stages lend 1627 slots to the prompt path: "
+            "1599 keep their experts in RAM too (3.04 GiB)\n"
+        )
+        self.assertFalse(stage_facts["wddm_limited"])
+        self.assertEqual(stage_facts["lend_slots"], 1627)
+        self.assertEqual(stage_facts["lend_backed"], 1599)
+        self.assertTrue(stage_facts["expert_spill"])
+
+        budget_facts = parse_facts(
+            "FileExpertSource: RAM budget 8.54 GiB: 2753 of the 10.58 GiB of experts the GPU cache does not hold, "
+            "by profile rank; the rest are read from the files\n"
+        )
+        self.assertTrue(budget_facts["expert_spill"])
+        full = parse_facts("the rest are read from the files\n"
+                           "strata serve: expert tiers: GPU 900 hits; since the start RAM 800 blobs, files 0 blobs")
+        self.assertFalse(full["expert_spill"])
 
 
 if __name__ == "__main__":

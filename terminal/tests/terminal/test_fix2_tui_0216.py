@@ -13,7 +13,7 @@ from unittest import mock
 from rich.console import Console
 
 from strata_cli import overview, render
-from strata_cli.launch import cmd, runner, screens, settings as S
+from strata_cli.launch import cmd, params, runner, screens, settings as S
 from strata_cli.launch.app import Ctx, LaunchApp
 from strata_cli.launch.runner import Runner
 from strata_control import drafting, drafting_fetch
@@ -213,19 +213,27 @@ class S2Nothing80ColumnsCut(Base):
         small(self, case, make_ctx())
 
     def test_the_advanced_rows_that_do_not_fit_end_with_an_ellipsis(self):
+        rows = [params.Row("STRATA_EXAMPLE_SETTING", "off", "", "",
+                           "A setting with a description wider than the space available in this column", False)]
+
         async def case(app, pilot, ctx):
             await goto(pilot, app, "advanced")
-            lines = [l for l in text_of(app).splitlines() if l.lstrip(" ›").startswith("STRATA_")]
+            glyphs = app.screen.menu().g
+            lines = [l for l in text_of(app).splitlines() if l.lstrip(" " + glyphs.cursor).startswith("STRATA_EXAMPLE_SETTING ")]
             self.assertTrue(lines)
             for line in lines:
                 self.assertLessEqual(len(line), 80)
-            self.assertTrue(any(l.endswith("…") for l in lines), lines)
-        small(self, case, make_ctx())
+            self.assertTrue(any(l.endswith("…" if glyphs.unicode else ".") for l in lines), lines)
+        with mock.patch.object(Ctx, "advanced_rows", return_value=rows):
+            small(self, case, make_ctx())
 
     def test_the_list_keeps_the_mark_of_the_recommendation_when_a_scrollbar_takes_two_cells(self):
         async def case(app, pilot, ctx):
             await press(pilot, "enter")
-            line = next(l for l in text_of(app).splitlines() if "›" in l and "IQ3_S" in l)
+            cursor = app.screen.menu().g.cursor
+            screen = text_of(app)
+            line = next((l for l in screen.splitlines() if l.lstrip().startswith(cursor) and "IQ3_S" in l), None)
+            self.assertIsNotNone(line, screen)
             self.assertRegex(line, r"fits \((recommended|rec\.)\)$")
         small(self, case, make_ctx(), size=(78, 24))
 

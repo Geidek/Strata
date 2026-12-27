@@ -34,6 +34,24 @@ static inline void wait_backoff(unsigned& n) {
     else if (n < 1024) std::this_thread::yield();
     else std::this_thread::sleep_for(std::chrono::microseconds(30));
 }
+
+static void wait_for_count(std::atomic<int>& counter, int target, bool notify_wait) {
+    if (!notify_wait) {
+        for (unsigned spins = 0; counter.load(std::memory_order_acquire) != target;) wait_backoff(spins);
+        return;
+    }
+    // The last worker signals the target value. The acquire load makes its results visible.
+    for (unsigned spins = 0;;) {
+        const int value = counter.load(std::memory_order_acquire);
+        if (value == target) return;
+        if (spins < 256) {
+            ++spins;
+            NCX_CPU_PAUSE();
+        } else {
+            counter.wait(value, std::memory_order_relaxed);
+        }
+    }
+}
 }  // namespace ncx
 
 namespace ncx::cpux {
@@ -192,6 +210,7 @@ struct NcxCpuExpertPool::Impl {
     int nthreads = 1;
     int spin_us = 200;
     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
+    bool notify_wait = false;
     std::vector<std::thread> workers;
 
     // unclaimed items of the open batch; CLOSED (negative) between batches (see work())
@@ -310,11 +329,16 @@ struct NcxCpuExpertPool::Impl {
         if (it < n1) {
             const int u = it / i1, b = it % i1;
             w1_blocks(u, b * m1, m1);
-            p1_left[u].fetch_sub(1, std::memory_order_release);
+            auto& left = p1_left[u];
+            if (notify_wait) {
+                if (left.fetch_sub(1, std::memory_order_release) == 1) left.notify_all();
+            } else {
+                left.fetch_sub(1, std::memory_order_release);
+            }
         } else {
             const int k = it - n1;
             const int u = k / i2, b = k % i2;
-            for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
+            wait_for_count(p1_left[u], 0, notify_wait);
             w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
         }
     }
@@ -326,8 +350,14 @@ struct NcxCpuExpertPool::Impl {
         for (;;) {
             const int64_t v = ctr.fetch_sub(1, std::memory_order_acq_rel);
             if (v <= 0) return;
-            do_item(total_items - (int)v);  // claim order = item order (phase-1 items first)
-            done.fetch_add(1, std::memory_order_release);
+            // The caller can reuse batch fields as soon as the last item is published.
+            const int items = total_items;
+            do_item(items - (int)v);  // claim order = item order (phase-1 items first)
+            if (notify_wait) {
+                if (done.fetch_add(1, std::memory_order_release) + 1 == items) done.notify_one();
+            } else {
+                done.fetch_add(1, std::memory_order_release);
+            }
         }
     }
 
@@ -360,7 +390,7 @@ struct NcxCpuExpertPool::Impl {
     bool pending = false;  // a submitted batch not yet waited for
     void finish() {
         work();
-        for (unsigned w = 0; done.load(std::memory_order_acquire) != total_items;) wait_backoff(w);
+        wait_for_count(done, total_items, notify_wait);
         ctr.store(CLOSED, std::memory_order_relaxed);
         pending = false;
     }
@@ -372,6 +402,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     I.nthreads = std::max(1, threads);
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
+    if (const char* s = std::getenv("NCX_CPU_ATOMIC_WAIT")) I.notify_wait = std::strcmp(s, "1") == 0;
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {
         if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");

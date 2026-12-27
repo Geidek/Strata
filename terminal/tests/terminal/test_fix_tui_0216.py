@@ -184,7 +184,10 @@ class SmallWindow(Base):
     def test_the_recommendation_stays_visible_beside_the_disk_verdict(self):
         async def case(app, pilot, ctx):
             await press(pilot, "enter")
-            line = next(l for l in text_of(app).splitlines() if "IQ3_S" in l and "›" in l)
+            cursor = app.screen.menu().g.cursor
+            screen = text_of(app)
+            line = next((l for l in screen.splitlines() if l.lstrip().startswith(cursor) and "IQ3_S" in l), None)
+            self.assertIsNotNone(line, screen)
             self.assertIn("no disk (rec.)", line)
             self.assertNotRegex(text_of(app), r"v31\d\d GB")
         self.run_small(case, make_ctx({**HW_12, "disk_free_gb": 88.0}))
