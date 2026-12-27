@@ -156,6 +156,15 @@ context, Vision and drafting choices. It respects explicit scheduling overrides.
 Quick measures short prompts even when the configured context is large. Its results
 do not predict throughput with a full context.
 
+On a 12-thread PC with six AVX2 workers and a host-staged pool on two Pascal
+cards, Thorough can also measure eight workers alongside the same CPU wakeup
+and GPU overlap settings. It checks the engine log for both worker counts and
+keeps the original CPU miss limits and promotion threshold fixed. Otherwise
+changing the number of threads can also move work from the CPU to the GPUs.
+The trial requires asynchronous promotion, both miss limits at 12 and admission
+after two misses. Manual worker or placement overrides take precedence. Quick
+continues to use the normal worker count.
+
 On two Pascal GPUs, the tuner checks the minimum available RAM after loading CPU
 Vision and a host-staged pool with pageable experts. If the baseline leaves less
 than 1 GiB above the free-RAM floor, supported engines try the scheduling options

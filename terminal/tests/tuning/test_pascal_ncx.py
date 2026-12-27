@@ -8,7 +8,8 @@ from strata_control.tune_session import parse_facts
 
 
 LOG = """[ncx] ARCH GTX 1080 Ti: sm_61 -> class Pascal, table: GTX
-[ncx] CPU experts: 6 threads (avx2)
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 2 misses
+[ncx] split miss policy: cpu_max_pinned=12 cpu_max_pageable=12 async_promo=on promo_budget=3 admit_margin=1.00
 [ncx] experts: PEER-POOL (host-staged), GPU1 6.12 GiB + GPU0 POOL 3.86 GiB"""
 
 
@@ -22,6 +23,14 @@ class NanoTuning(TestCase):
                                                 system={"gpus": []})
         self.ctx.facts = parse_facts(LOG)
         self.ctx.capabilities = frozenset({"ncx"})
+
+    def _worker_ctx(self):
+        ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(),
+                                           system={"gpus": []})
+        ctx.facts = parse_facts(LOG)
+        ctx.capabilities = frozenset({"ncx", "ncx_workers"})
+        ctx.logical_threads = 12
+        return ctx
 
     @mock.patch.dict(os.environ, {}, clear=True)
     def test_schedule_only_and_preserve_explicit_switches(self):
@@ -44,6 +53,56 @@ class NanoTuning(TestCase):
         self.ctx.facts = parse_facts(LOG)
         self.ctx.capabilities = frozenset()
         self.assertEqual(tune_knobs.plan_arms(self.ctx)[0], [])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_worker_trial_is_thorough_only_and_keeps_quick_wait_overlap_first(self):
+        ctx = self._worker_ctx()
+        self.assertEqual(ctx.facts["ncx_cpu_threads"], 6)
+        self.assertEqual(ctx.facts["ncx_cpu_admit"], 2)
+        self.assertEqual(ctx.facts["ncx_cpu_caps"], [12, 12])
+        self.assertTrue(ctx.facts["ncx_async_promo"])
+
+        quick = tune_ncx.arms(ctx, "quick")
+        self.assertEqual(quick[0].id, "ncx_wait_overlap")
+        self.assertEqual(quick[0].env, {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1"})
+        self.assertFalse(any(arm.id == "ncx_workers8" for arm in quick))
+
+        thorough = tune_ncx.arms(ctx, "thorough")
+        self.assertEqual(thorough[0].id, "ncx_wait_overlap")
+        worker = next(arm for arm in thorough if arm.id == "ncx_workers8")
+        self.assertEqual(worker.env, {
+            tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1",
+            "NCX_CPU_EXPERTS": "8", "NCX_CPU_MAX_PINNED": "12",
+            "NCX_CPU_MAX_PAGEABLE": "12", "NCX_CPU_ADMIT": "2",
+        })
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_worker_trial_requires_live_policy_and_no_explicit_worker_override(self):
+        def has_worker(ctx):
+            return any(arm.id == "ncx_workers8" for arm in tune_ncx.arms(ctx, "thorough"))
+
+        ctx = self._worker_ctx()
+        self.assertTrue(has_worker(ctx))
+
+        no_capability = self._worker_ctx()
+        no_capability.capabilities = frozenset({"ncx"})
+        self.assertFalse(has_worker(no_capability))
+
+        explicit_arg = self._worker_ctx()
+        explicit_arg.base_args += ["--cpu-experts", "6"]
+        self.assertFalse(has_worker(explicit_arg))
+
+        for key, value in tune_ncx.WORKER_ENV.items():
+            with self.subTest(explicit_env=key), mock.patch.dict(os.environ, {key: value}, clear=True):
+                self.assertFalse(has_worker(self._worker_ctx()))
+
+        non_staged = self._worker_ctx()
+        non_staged.facts = parse_facts(LOG.replace("host-staged", "P2P direct"))
+        self.assertFalse(has_worker(non_staged))
+
+        changed_cap = self._worker_ctx()
+        changed_cap.facts = parse_facts(LOG.replace("cpu_max_pageable=12", "cpu_max_pageable=11"))
+        self.assertFalse(has_worker(changed_cap))
 
     def test_identity_tracks_model_layout_and_vision(self):
         choices = presets.choices_from_config(self.cfg)
@@ -203,6 +262,21 @@ class NanoTuning(TestCase):
         self.assertTrue(tune_ncx.scheduler_only(scheduled))
         self.assertTrue(tune_ncx.scheduler_only({"env": {tune_ncx.WAIT: "1", keep: "8"}}))
         self.assertFalse(tune_ncx.scheduler_only({"env": {keep: "7"}}))
+        workers = {"env": {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", keep: "7",
+                           **tune_ncx.WORKER_ENV}}
+        self.assertTrue(tune_ncx.scheduler_only(workers))
+        for missing in tune_ncx.WORKER_ENV:
+            incomplete = {"env": {**workers["env"]}}
+            incomplete["env"].pop(missing)
+            with self.subTest(incomplete_worker_env=missing):
+                self.assertFalse(tune_ncx.scheduler_only(incomplete))
+        for bad in (
+                {**workers["env"], tune_ncx.OVERLAP: "0"},
+                {**workers["env"], "NCX_CPU_MAX_PAGEABLE": "11"},
+                {**workers["env"], "NCX_CPU_ADMIT": "3"},
+        ):
+            with self.subTest(invalid_worker_env=bad):
+                self.assertFalse(tune_ncx.scheduler_only({"env": bad}))
         for value in ("6", "9", "07", "7.0"):
             with self.subTest(reserve=value):
                 self.assertFalse(tune_ncx.scheduler_only({"env": {tune_ncx.WAIT: "1", keep: value}}))

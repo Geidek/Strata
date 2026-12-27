@@ -127,6 +127,12 @@ def parse_facts(text: str) -> dict[str, Any]:
     low = text.lower()
     if "[ncx]" in low:
         facts["ncx_cpu"] = bool(re.search(r"\[ncx\] cpu experts: [1-9]\d* threads?\b", low))
+        workers = re.search(r"\[ncx\] cpu experts: (\d+) threads? \(avx2\),[^\n]*?promotion after (\d+) misses", low)
+        policy = re.search(r"\[ncx\] split miss policy: cpu_max_pinned=(\d+) cpu_max_pageable=(\d+) async_promo=(on|off)\b", low)
+        if workers and policy:
+            facts["ncx_cpu_threads"], facts["ncx_cpu_admit"] = map(int, workers.groups())
+            facts["ncx_cpu_caps"] = [int(policy[1]), int(policy[2])]
+            facts["ncx_async_promo"] = policy[3] == "on"
         facts["ncx_staged_pool"] = "[ncx] experts: peer-pool (host-staged)" in low
         facts["ncx_pascal"] = "-> class pascal," in low
         # The NCX CPU picture reader keeps 6 GiB back when the pageable tier

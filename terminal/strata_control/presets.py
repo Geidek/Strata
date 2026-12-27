@@ -151,7 +151,8 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_DYNAMIC_RAM_RESERVE", *tune_knobs.CACHE_ENV,
                      "STRATA_SPLIT_COMMIT_ASYNC", "STRATA_COMMIT_SYNC", "NCX_CPU_ATOMIC_WAIT",
                      "NCX_PEER_OVERLAP", "NCX_POOL_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB",
-                     "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB")
+                     "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB", "NCX_CPU_EXPERTS", "NCX_CPU_ADMIT",
+                     "NCX_CPU_MAX_PINNED", "NCX_CPU_MAX_PAGEABLE")
     env = {key: str(configured[key]) if key in configured else os.environ[key]
            for key in reserve_names if key in configured or key in os.environ}
     policy = {"args": flags, "env": env}

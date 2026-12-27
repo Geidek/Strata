@@ -412,6 +412,10 @@ class Tuner:
                     requested = args[args.index("--layer-split") + 1]
                     if str(eng.facts.get("qwen_cut")) != str(requested):
                         raise StartFailed("UNSUPPORTED", "the requested Qwen4 layer split was not active")
+                if self.ctx.family == "nemochonk" and "NCX_CPU_EXPERTS" in env:
+                    from strata_control import tune_ncx
+                    if not tune_ncx.worker_policy_matches(eng.facts, int(env[tune_ncx.WORKERS])):
+                        raise StartFailed("UNSUPPORTED", "the Nano worker count or expert placement was not active")
                 res = eng.measure(spec)
                 if points is not None and res.status == "PASS":
                     start_points = self.clock()
