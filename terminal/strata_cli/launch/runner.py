@@ -3414,10 +3414,25 @@ class Runner:
 
     # ---- 4. tuning
     def tuning_applies(self) -> bool:
-        """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
-        Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
+        """Check model eligibility for planning and the selected NCX engine before measuring."""
         if S.is_hy4_gguf(self.s):
             return False
+        if self.is_nemochonk():
+            if self.config_path is None:
+                return S.nemochonk_tuning_target(self.catalog.computer(), self.s.model, self.s.model_path)
+            if not WINDOWS:
+                return False
+            from serve.nemochonk_kind import model_path
+            from strata_control import engine_component as ec, nemochonk_family, tune_ncx
+            try:
+                cfg = read_config(self.config_path)
+                if str(cfg.get("backend") or "cuda").lower() != "cuda" or not nemochonk_family.build_of_file(model_path(cfg)):
+                    return False
+                root = Path(self.components_dir) if self.components_dir else None
+                exe = ec.expand(cfg["exe"], cfg, root=root, full=False)
+                return tune_ncx.supported(exe)
+            except (OSError, ValueError, TypeError, KeyError, ec.EngineMissing):
+                return False
         if self.is_qwen4():
             from strata_control import qwen4_family
             return qwen4_family.is_gguf_build(self.s.model)
@@ -3425,10 +3440,12 @@ class Runner:
 
     def tune(self) -> None:
         s = self.s
-        if s.tune == "skip":
+        if s.tune == "skip" and not (self.retune and self.is_nemochonk()):
             return
-        if not self.tuning_applies():                        # Hy4-Flash, Inkling-2-Mini, Ling and the Qwen4 .strata builds have no tuning knobs (#R1: it used to return here without a word and the launch went on as if tuned)
-            if s.family not in ("hy4-flash", "inkling-2-mini"):
+        if not self.tuning_applies():
+            if self.is_nemochonk():
+                self.emit("tune", "Tuning skipped: NemoChonk tuning needs a native Compact or Ultra pack and a compatible Windows CUDA NCX engine.", 100)
+            elif s.family not in ("hy4-flash", "inkling-2-mini"):
                 self.emit("tune", "Tuning skipped: this model has no tuning settings.", 100)
             return
         from strata_control import presets
@@ -3458,7 +3475,7 @@ class Runner:
             pass
         argv = self._cli("tune", "auto", self.profile, "--mode", mode, "--output", "json", "--status-file", str(status_file),
                          "--name", (s.name or self.name))
-        if s.tune_allow_small:
+        if s.tune_allow_small and not self.is_nemochonk():
             argv.append("--allow-small-differences")
         self.stop_own_server_for_tuning()
         self.emit("tune", "Tuning for the best speed. Close other heavy programs while it measures.", 0)

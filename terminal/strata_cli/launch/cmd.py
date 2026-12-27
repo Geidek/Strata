@@ -1175,7 +1175,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 return fail("This Terminal does not carry the model list, so the screens cannot open. Install it again with the one-line installer.", 5)
             from strata_cli.launch import app
             return _tui(app.run_tui, None, catalog=catalog, feed=a.feed, open_page=bool(a.open),
-                        restart=bool(getattr(a, "restart", False)), guided_extra=s.extra)
+                        retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)), guided_extra=s.extra)
         if catalog is None:
             return fail("This Terminal does not carry the model list. Install it again with the one-line installer.", 5)
         if getattr(a, "retune", False) and s.tune == "skip":
@@ -1221,6 +1221,8 @@ def run_launch(a: argparse.Namespace) -> int:
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
                 tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
+                if s.family == "nemochonk" and s.tune != "skip":
+                    tune_word = f"{s.tune} (requires a compatible Windows CUDA NCX engine)" if tune_word == s.tune else "skipped (requires a Windows CUDA Nano pack)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
                 for n in notes:

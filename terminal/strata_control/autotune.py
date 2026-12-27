@@ -429,6 +429,13 @@ class Tuner:
                     "not_tried": r.not_tried}
 
     def _spec(self, *, confirming: bool = False) -> RequestSet:
+        if self.ctx.family == "nemochonk":
+            # Scan a short prompt first. At Pascal prefill rates a 96K prompt
+            # alone would exhaust the quick budget before a single comparison.
+            deep = self.o.mode == "thorough"
+            return RequestSet(warmups=1, decodes=5 if deep else 3, decode_tokens=160 if deep else 96,
+                              pp_tokens=min(max(128, self.ctx.context_tokens // 2), 2048 if deep else 512),
+                              long_tokens=4096 if deep and confirming and self.ctx.context_tokens >= 8192 else 0)
         long_tokens = 0
         if self.ctx.context_tokens >= 65536:
             # long contexts mean long prompts: the chunk size (spec 4.3) only shows on a long one
@@ -457,7 +464,7 @@ class Tuner:
         pr_rows: list[dict[str, Any]] = []
 
         def per_request_points(eng: Any) -> None:
-            if o.per_request:
+            if o.per_request and self.ctx.family != "nemochonk":
                 pr_rows.extend(self._per_request_stage(eng))
 
         self._say("base", "Measuring your current settings")
@@ -480,6 +487,8 @@ class Tuner:
         spare = (base1.min_avail_mib or 0) - o.min_free_ram_mib
         self.ctx.facts = {**base1.facts, "cache_ram_ok": spare >= 0,
                           "cache_headroom": min(8, max(4, 8 - int(spare // 1024)))}
+        if "split_commit" in self.ctx.capabilities:
+            self.ctx.facts["split_commit_supported"] = True
         if base1.vram_used_mib is not None and self.total_vram is None:
             cards = [g for g in self.system().get("gpus", []) if g.get("vram_total_mib")]
             self.total_vram = sum(g["vram_total_mib"] for g in cards) if cards else None
@@ -854,11 +863,15 @@ class Tuner:
                 continue
             if spec["answer"] != "exact" and not tune_knobs.allowed(spec["answer"], self.ctx):
                 continue
-            for v in spec["values"]:
+            values = spec["values"]
+            if spec["key"] == "spec_min_p" and "qwen_min_p" in eng.facts:
+                # The actual default is the control, not a potential winner.
+                values = [v for v in (0.7, 0.5, 0.3) if v != eng.facts["qwen_min_p"]]
+            for v in values:
                 points.append((spec["key"], v))
         if not points:
             return []
-        own = tune_knobs._current(self.ctx.base_args, "--spec-min-p")
+        own = eng.facts.get("qwen_min_p", tune_knobs._current(self.ctx.base_args, "--spec-min-p"))
         control = ("control", float(own)) if own not in (None, "") and self.ctx.backend != "metal" else None
         rounds = 3
         default: dict[int, list[float]] = {}
@@ -1004,7 +1017,7 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     used = [g for g in cards if not wanted or g.get("index") in wanted] or cards
     ctx_tokens = 32768
     for i, a in enumerate(args):
-        if a == "--max-context" and i + 1 < len(args) and str(args[i + 1]).isdigit():
+        if a in ("--max-context", "--ctx") and i + 1 < len(args) and str(args[i + 1]).isdigit():
             ctx_tokens = int(args[i + 1])
     mem = system.get("memory") or {}
     cpu = system.get("cpu") or {}
@@ -1018,7 +1031,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         except Exception:  # noqa: BLE001
             arch = None
     return tune_knobs.Context(
-        backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used) if cards else len(wanted or [])),
+        backend=backend, family=family or ("nemochonk" if cfg.get("family") == "nemochonk" else detect_family(args)),
+        gpu_count=max(1, len(used) if cards else len(wanted or [])),
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,

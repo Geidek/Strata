@@ -142,6 +142,20 @@ their expert inputs or results are ready. The workers still spin briefly for sho
 This setting is experimental. It changes how threads wait and keeps the expert math and
 placement the same. Set it in the shell that starts Strata. Omit it for the default behavior.
 
+### Tuning Nano on Windows CUDA
+
+In this fork, select the native Compact or Ultra pack in `strata launch` and choose Quick
+on the tuning screen. To measure a saved setup again, run
+`strata launch --preset "My Nano preset" --tune quick --retune` with its saved name.
+The installed engine must support both `NCX_CPU_ATOMIC_WAIT` and `NCX_PEER_OVERLAP`.
+
+Quick checks whether CPU experts are active. With a two-card host-staged pool it also
+measures CPU wakeup with overlapping transfers. Thorough can compare overlap alone
+and try eight-row trunk prefill on Pascal. The tuner keeps the configured GPU roles,
+context, Vision and drafting choices. It respects explicit scheduling overrides.
+Quick measures short prompts even when the configured context is large. Its results
+do not predict throughput with a full context.
+
 ## Verification & Quality Gates
 
 - **Unit tests (`nc_unit_test`)**: **33/33 suites PASS** across MXFP4, GDP Householder-3 + exact FP32 WY chunked prefill (`cos=1.0000000`), tiled `cp.async` + BF16 `mma.sync` MQA prefill (`cos=1.0000000`), DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, BF16/F16 prefill parity, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), `T<=6` fused Q8_1 epilogues (7 kernels, `0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), AVX2 `f32->bf16` Peer staging (`bad=0`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.81x` on RTX 3090), DSA Indexer WMMA TC (`2.95x`), Dense BF16 prefill cache, DSA KV quant parity, MTP speculative sampling, Tekken v15 normalization, HTTP UTF-8 JSON sanitization, and `mmproj` guard.

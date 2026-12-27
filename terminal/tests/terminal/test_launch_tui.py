@@ -17,6 +17,7 @@ from unittest import mock
 from strata_cli.launch import access, settings as S, store
 from strata_cli.launch.app import Ctx, LaunchApp, run_monitor
 from strata_cli.launch.runner import Cancelled, Event, LaunchError, Result
+from strata_cli.launch.screens import flow_for
 from strata_cli.launch.widgets import Glyphs
 from tests.terminal.launch_support import HW_12, HW_24, HW_2X16, Home, catalog, text_of
 
@@ -31,6 +32,21 @@ def make_ctx(hw=None, settings=None):
     cat = catalog(hw or HW_12)
     comp = cat.computer()
     return Ctx(catalog=cat, computer=comp, rows=cat.rows(comp.raw), settings=settings or S.LaunchSettings(), glyphs=Glyphs(True))
+
+
+def test_nemochonk_tuning_menu_targets_windows_cuda_native_packs():
+    with Home():
+        ctx = make_ctx(settings=S.LaunchSettings(family="nemochonk", model="Compact", vision="cpu"))
+        with mock.patch.object(S.sys, "platform", "win32"):
+            assert "tuning" in flow_for(ctx)
+            assert "tuning" in flow_for(ctx, "nemochonk", "Ultra")
+            assert "tuning" not in flow_for(ctx, "nemochonk", "Q4_K_M")
+            assert "pictures" in flow_for(ctx)
+            ctx.computer.engine_vendor = "amd"
+            assert "tuning" not in flow_for(ctx)
+        with mock.patch.object(S.sys, "platform", "linux"):
+            ctx.computer.engine_vendor = "nvidia"
+            assert "tuning" not in flow_for(ctx)
 
 
 class FakeRunner:

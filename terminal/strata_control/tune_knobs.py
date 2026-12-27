@@ -214,6 +214,7 @@ class Context:
     base_args: list[str] = field(default_factory=list)
     fixed_env: dict[str, Any] = field(default_factory=dict)
     work_profile: bool = False
+    capabilities: frozenset[str] = frozenset()
 
 
 HEADROOM = "STRATA_RESIDENT_HEADROOM_GIB"
@@ -490,7 +491,9 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
     chosen: list[PlannedArm] = []
     skipped: list[dict[str, str]] = []
     seen: set[str] = set()
-    candidates = (*cache_arms(ctx, mode), *ARMS)
+    from strata_control import tune_ncx, tune_pascal
+    candidates = (*tune_ncx.arms(ctx, mode), *tune_pascal.qwen_split_arms(ctx, mode),
+                  *cache_arms(ctx, mode), *ARMS)
     for cls in classes:
         for arm in candidates:
             if cls not in arm.classes or arm.id in seen:
@@ -501,6 +504,9 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
                 skipped.append({"id": arm.id, "label": arm.label, "reason": reason})
 
             if ctx.family not in arm.families:
+                continue
+            if "--spec" in arm.set_args and ctx.facts.get("qwen_spec") == arm.set_args["--spec"]:
+                skip("the loaded Qwen4 draft layer already uses this depth")
                 continue
             if ctx.backend not in arm.backends:
                 skip(f"not a {ctx.backend} setting")

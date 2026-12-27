@@ -125,6 +125,18 @@ def parse_facts(text: str) -> dict[str, Any]:
     if "workers" not in facts and "cpu_threads" in facts:
         facts["workers"] = facts["cpu_threads"]
     low = text.lower()
+    if "[ncx]" in low:
+        facts["ncx_cpu"] = bool(re.search(r"\[ncx\] cpu experts: [1-9]\d* threads?\b", low))
+        facts["ncx_staged_pool"] = "[ncx] experts: peer-pool (host-staged)" in low
+        facts["ncx_pascal"] = "-> class pascal," in low
+    # Qwen4 replaces the plain --spec with the draft layer's settings at
+    # launch. Read only the numeric values, never retain a command line.
+    starts = re.findall(r"engine started: ([^\r\n]+)", low)
+    if starts and "--ple-gguf " in starts[-1] and "--mtp " in starts[-1] and "draft layer loaded" in low:
+        for flag, key in (("spec", "qwen_spec"), ("spec-min-p", "qwen_min_p")):
+            values = re.findall(rf" --{flag} (\d+(?:\.\d+)?)(?=\s|$)", starts[-1])
+            if values:
+                facts[key] = float(values[-1])
     # the engine's low-RAM resident mode (--resident-experts) says so in its log; "resident experts" alone is the GPU cache's own wording
     facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
     facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
