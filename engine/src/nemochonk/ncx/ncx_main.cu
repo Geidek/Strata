@@ -829,7 +829,7 @@ struct Engine {
     bool pool_heat = std::getenv("NCX_POOL_HEAT") != nullptr && std::atoi(std::getenv("NCX_POOL_HEAT")) != 0;  // opt-in heat-density bypass for GPU-copied misses (LRU + async_promo measured faster on 3070 & 5080)
     bool async_promo = std::getenv("NCX_ASYNC_PROMO") == nullptr || std::atoi(std::getenv("NCX_ASYNC_PROMO")) != 0;  // Qwen-Flash-Next style: compute misses on CPU in place, promote hot misses asynchronously on stc
     int heat_rows = 0;
-    PageableHistory ram_history;
+    PageableHistory ram_history, route_history;
     int cpu_max_pinned = 0, cpu_max_pageable = 4, promo_budget = 2;
     float admit_margin = std::getenv("NCX_ADMIT_MARGIN") ? (float)std::atof(std::getenv("NCX_ADMIT_MARGIN")) : 1.00f;
     std::vector<cudaEvent_t> ev_promo;
@@ -852,6 +852,9 @@ struct Engine {
     bool logged_cpu_first = false;
     const bool peer_router = std::getenv("NCX_PEER_ROUTER") && std::strcmp(std::getenv("NCX_PEER_ROUTER"), "1") == 0;
     bool logged_peer_router = false;
+    const bool peer_early = std::getenv("NCX_PEER_EARLY") && std::strcmp(std::getenv("NCX_PEER_EARLY"), "1") == 0;
+    bool logged_peer_early = false;
+    const bool peer_packet = std::getenv("NCX_PEER_PACKET") && std::strcmp(std::getenv("NCX_PEER_PACKET"), "1") == 0;
     double peer_router_s = 0, peer_cpu_s = 0;
     int peer_layers = 0, peer_cpu_joins = 0;
     int cpu_rows = 0, cpu_pack_rows = 0, gpu_miss_rows = 0;
@@ -2705,10 +2708,10 @@ void Engine::setup_experts() {
     // Traffic-density + layer-priority sorting (p_hit * layer_slot_weight / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
     // Fallback when all experts carry a uniform (or missing) routing prior: interleave round-robin across layers (rank_in_layer first, then layer weight) so no large-slab layer is starved.
     static const bool sort_density = !std::getenv("NCX_SORT_DENSITY") || std::atoi(std::getenv("NCX_SORT_DENSITY")) != 0;
-    float p_min = total_experts ? pack.experts[0].p_hit : 0.f;
+    float p_min = total_experts ? pack.pool_score(0) : 0.f;
     float p_max = p_min;
     for (size_t i = 1; i < total_experts; ++i) {
-        const float ph = pack.experts[i].p_hit;
+        const float ph = pack.pool_score(i);
         if (ph < p_min) p_min = ph;
         if (ph > p_max) p_max = ph;
     }
@@ -2726,8 +2729,8 @@ void Engine::setup_experts() {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
             const auto& xa = pack.experts[(size_t)a];
             const auto& xb = pack.experts[(size_t)b];
-            const double wa = (double)xa.p_hit * (double)layer_slot_weight(a / NEXP);
-            const double wb = (double)xb.p_hit * (double)layer_slot_weight(b / NEXP);
+            const double wa = (double)pack.pool_score(a) * (double)layer_slot_weight(a / NEXP);
+            const double wb = (double)pack.pool_score(b) * (double)layer_slot_weight(b / NEXP);
             if (sort_density) {
                 const double da = wa / (double)std::max<uint32_t>(1u, xa.bytes);
                 const double db = wb / (double)std::max<uint32_t>(1u, xb.bytes);
@@ -4510,6 +4513,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool staged_decode) {
     if (by_e.empty()) by_e.resize(NEXP);
     for (int e : pp.touched) by_e[(size_t)e].clear();
     pp.touched.clear();
+    if (T == 1) route_history.observe_routes(base_g, h_ids, P);
     for (int p = 0; p < P; ++p) {
         const int e = h_ids[p];
         if (peer && peer_own1[(size_t)(base_g + e)]) continue;
@@ -4615,7 +4619,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool staged_decode) {
     // A staged peer row is already on the host. Submit its CPU misses before
     // building and uploading the resident descriptor list. Both consumers
     // use disjoint pairs, and the join still precedes the peer combine.
-    const bool cpu_first = staged_decode && peer_cpu_first && arch.cls == ncx::ArchClass::PASCAL &&
+    const bool cpu_first = staged_decode && (peer_cpu_first || (peer_early && peer_router)) && arch.cls == ncx::ArchClass::PASCAL &&
                            !cpu_list.empty() && !resident.empty();
     if (!resident.empty()) {
         for (int e : resident) {
@@ -5214,7 +5218,15 @@ void Engine::forward(const int* ids, int T) {
     // After dispatch the staged row has a dedicated producer event. Queue the
     // independent mixer and shared branch before the host waits on that event.
     const bool defer_router = staged_decode && peer_router && arch.cls == ncx::ArchClass::PASCAL && dbgp == 0;
+    // With one live row, the second latent row is free until the next forward.
+    // Route directly into its first 40 bytes. Both endpoints can copy the
+    // contiguous [latent | ids] without another kernel or host-side packing.
+    static_assert(LAT * sizeof(bf16) >= TOPK * sizeof(int32_t) && (LAT * sizeof(bf16)) % 16 == 0);
+    const bool packet = peer_packet && defer_router && Tmax >= 2 && !pp_on;
+    const bool before_shared = peer_early && defer_router && !pp_on;
     auto run_layer = [&](Layer& l) {
+        int32_t* const saved_ids = d_topk_ids;
+        if (packet && l.ffn == 2) d_topk_ids = reinterpret_cast<int32_t*>(d_latent + LAT);
         hts(0);
         sh_early_done = false;
         normed_ready = false;
@@ -5418,6 +5430,15 @@ void Engine::forward(const int* ids, int T) {
             else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
             hts(3);
         } else if (l.ffn == 2) {
+            // The mixer's output is outside the routed scratch alias. Queue
+            // misses while the shared expert can still overlap CPU execution.
+            if (before_shared) {
+                run_moe_pool(l, T, 0, true);
+                if (!logged_peer_early) {
+                    std::fprintf(stderr, "[ncx] staged expert submit before shared branch\n");
+                    logged_peer_early = true;
+                }
+            }
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
             if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
@@ -5438,7 +5459,7 @@ void Engine::forward(const int* ids, int T) {
             if (peer) {
                 // The mixer and shared expert are independent of routed CPU rows.
                 // Collect them before the sole peer combine, still on this layer.
-                if (defer_router) {
+                if (defer_router && !before_shared) {
                     run_moe_pool(l, T, 0, true);
                     if (!logged_peer_router) {
                         std::fprintf(stderr, "[ncx] staged router wait after mixer and shared expert\n");
@@ -5476,6 +5497,7 @@ void Engine::forward(const int* ids, int T) {
         if (sub_cb && l.ffn == 2) sub_cb("shared_out", d_shared_out, (size_t)T * H * 2);
         if (ov) tl(l, 3);
         if (pfw) pf_pending = true;
+        d_topk_ids = saved_ids;
     };
     // T <= graph_max_t decode in FULL or direct-mapped pinned RAM mode: position-independent runs of layers (everything
     // except DSA layers, whose kernels take KV position) are captured once as graphs and replayed with one launch per run.

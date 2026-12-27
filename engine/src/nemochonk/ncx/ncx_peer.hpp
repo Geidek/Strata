@@ -104,7 +104,8 @@ private:
     float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
     // staging (no P2P)
-    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
+    bool packet_ = false, packet_logged_ = false;
+    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16] or one [latent | ids] packet
     float* h_ret_ = nullptr;     // [T*10, 768]
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
     bool merge_recorded_ = false;

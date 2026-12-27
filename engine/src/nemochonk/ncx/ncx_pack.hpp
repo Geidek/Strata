@@ -121,6 +121,10 @@ struct Pack {
     std::vector<int> layer_ids, moe_ids;
     int n_experts = 0;
     std::vector<Expert> experts;  // moe_slot * n_experts + e
+    std::vector<float> peer_priority;  // optional placement scores only, never router weights
+    float pool_score(size_t i) const {
+        return peer_priority.empty() ? experts[i].p_hit : peer_priority[i];
+    }
     uint8_t e8p[256 * 8] = {};
     bool have_e8p = false;
     std::vector<S5Record> s5;

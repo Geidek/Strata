@@ -1244,6 +1244,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                          gen_cnt, tg_ms);
         std::fflush(stdout);
         e.ram_history.checkpoint();
+        e.route_history.checkpoint();
     }
     rd.detach();
     return 0;
