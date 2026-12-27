@@ -151,7 +151,7 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_DYNAMIC_RAM_RESERVE", *tune_knobs.CACHE_ENV,
                      "STRATA_PASCAL_GU128", "STRATA_GU_NT512", "STRATA_EXP_MODE",
                      "STRATA_SPLIT_BOUNCE", "STRATA_SPLIT_COMMIT_ASYNC", "STRATA_COMMIT_SYNC", "NCX_CPU_ATOMIC_WAIT",
-                     "NCX_PEER_CPU_FIRST", "NCX_PEER_OVERLAP", "NCX_POOL_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB",
+                     "NCX_PEER_CPU_FIRST", "NCX_PEER_ROUTER", "NCX_PEER_OVERLAP", "NCX_POOL_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB",
                      "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB", "NCX_CPU_EXPERTS", "NCX_CPU_ADMIT",
                      "NCX_CPU_MAX_PINNED", "NCX_CPU_MAX_PAGEABLE")
     env = {key: str(configured[key]) if key in configured else os.environ[key]
@@ -251,7 +251,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     tuned_env = (preset.get("settings") or {}).get("env") or {}
     old_policy, new_policy = old.get("memory_policy") or {}, now.get("memory_policy") or {}
     guarded = (*tune_knobs.CACHE_ENV, "STRATA_PASCAL_GU128", "STRATA_SPLIT_BOUNCE", "STRATA_SPLIT_COMMIT_ASYNC",
-               "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_CPU_FIRST", "NCX_PEER_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB")
+               "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_CPU_FIRST", "NCX_PEER_ROUTER", "NCX_PEER_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB")
     if (any(k in tuned_env for k in guarded) and old_policy != new_policy
             or "experts" in old_policy and old_policy.get("experts") != new_policy.get("experts")):
         hard.append("the expert cache or GPU layout changed")

@@ -362,6 +362,8 @@ def auto(a: argparse.Namespace) -> int:
             ctx.capabilities |= {"ncx_ram_keep"}
         if opts.mode == "thorough" and tune_ncx.has_switches(exe, *tune_ncx.WORKER_ENV):
             ctx.capabilities |= {"ncx_workers"}
+        if tune_ncx.has_switches(exe, tune_ncx.ROUTER):
+            ctx.capabilities |= {"ncx_router"}
         if tune_ncx.has_switches(exe, tune_ncx.CPU_FIRST):
             ctx.capabilities |= {"ncx_cpu_first"}
         opts.per_request = False

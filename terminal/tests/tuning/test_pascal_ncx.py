@@ -43,6 +43,29 @@ class NanoTuning(TestCase):
         self.ctx.facts["ncx_staged_pool"] = False
         self.assertFalse(trials())
 
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_router_wait_requires_staged_pascal_and_a_matching_engine(self):
+        def trials(mode="quick"):
+            return [arm.env for arm in tune_knobs.plan_arms(self.ctx, mode=mode)[0] if tune_ncx.ROUTER in arm.env]
+
+        self.assertFalse(trials())
+        self.ctx.capabilities |= {"ncx_router", "ncx_cpu_first"}
+        env, = trials()
+        self.assertEqual(trials("thorough"), [env])
+        self.assertEqual(env, {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", tune_ncx.ROUTER: "1"})
+        self.assertIn(tune_ncx.ROUTER, autotune._FIRST_USE_MARKERS)
+        self.assertTrue(tune_ncx.scheduler_only({"env": env}))
+        for invalid in ({tune_ncx.ROUTER: "1"}, {**env, tune_ncx.OVERLAP: "0"},
+                        {**env, tune_ncx.CPU_FIRST: "1"}, {**env, **tune_ncx.WORKER_ENV}):
+            self.assertFalse(tune_ncx.scheduler_only({"env": invalid}))
+        for fixed in ({tune_ncx.ROUTER: "0"}, {tune_ncx.CPU_FIRST: "1"}, {tune_ncx.OVERLAP: "0"}):
+            self.ctx.fixed_env = fixed
+            self.assertFalse(trials())
+        self.ctx.fixed_env = {}
+        for fact in ("ncx_pascal", "ncx_staged_pool", "ncx_cpu"):
+            with mock.patch.dict(self.ctx.facts, {fact: False}):
+                self.assertFalse(trials())
+
     def test_only_score_paths_seen_during_measurement(self):
         from contextlib import contextmanager
         from tests.tuning.stub_session import FakeClock, StubSession
@@ -363,6 +386,15 @@ class NanoServe(TestCase):
             for cfg in ({**self.cfg, "backend": "hip"}, {**self.cfg, "args": ["--model", "custom.gguf"]}):
                 self.assertIs(self.server._startup_tuning(cfg), cfg)
             apply.assert_not_called()
+
+    def test_router_winner_respects_reserve_and_later_overrides(self):
+        winner = {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", tune_ncx.ROUTER: "1", tune_ncx.RAM_KEEP: "8"}
+        self.save(env=winner)
+        run = self.server._startup_tuning(self.cfg)
+        self.assertEqual(run, {**self.cfg, "env": winner})
+        changed = {**self.cfg, "env": {tune_ncx.ROUTER: "0"}}
+        now = {**self.identity, "memory_policy": presets.memory_policy(changed)}
+        self.assertFalse(presets.overlay(changed, now=now)[1]["applied"])
 
     def test_measured_vision_headroom_respects_later_ram_overrides(self):
         env = {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", tune_ncx.RAM_KEEP: "8"}
