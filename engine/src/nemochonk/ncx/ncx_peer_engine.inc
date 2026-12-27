@@ -31,7 +31,8 @@ void Engine::setup_experts_peer() {
         setup_experts();
     };
     peer.reset(new ncx::PeerExperts());
-    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, peer_pool)) {
+    if (peer_borrow) peer->limit_staged_workspace();
+    if (!peer->init(pack, 0, peer_dev, peer_borrow ? pp_max : Tmax, peer_staged, err, peer_pool)) {
         std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
         if (strict) std::exit(6);
         one_card("the peer card cannot be used");
@@ -85,6 +86,10 @@ void Engine::setup_experts_peer() {
         }
         if (!peer->load_peer_only(pack, pp, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }
         peer_own1.swap(pp.owner);
+        if (peer_borrow && !peer->p2p()) {
+            std::fprintf(stderr, "[ncx] staged peer workspace: transport %d, tile 1024, borrow %d\n",
+                         pp_max, pp_max);
+        }
         peer_expert_count = (int)std::count(peer_own1.begin(), peer_own1.end(), 1);
         return;
     }

@@ -846,6 +846,7 @@ struct Engine {
     std::unique_ptr<ncx::PeerExperts> peer;
     int peer_dev = -1;
     bool peer_staged = false, peer_pool = false;
+    bool peer_borrow = false;  // the peer has transport buffers for the full borrowed chunk
     const bool peer_overlap = std::getenv("NCX_PEER_OVERLAP") && std::strcmp(std::getenv("NCX_PEER_OVERLAP"), "1") == 0;
     const bool ht_on = std::getenv("NCX_HT") != nullptr;
     const bool peer_cpu_first = std::getenv("NCX_PEER_CPU_FIRST") && std::strcmp(std::getenv("NCX_PEER_CPU_FIRST"), "1") == 0;
@@ -2049,6 +2050,15 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         d_arena = nullptr;
     }
     Tcap = Tmax;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    // Keep decode scratch small. Only the host-staged pool path can opt in.
+    if (peer_pool && peer_dev >= 0 && !pack.is_gguf && arch.sm == 61 && acfg.grouped_dp4a == 2 &&
+        !std::getenv("NCX_PP_CHUNK") && !std::getenv("NCX_PP_STAGE") && !std::getenv("NCX_PP_FRAC")) {
+        const char* mode = std::getenv("NCX_PEER_WORKSPACE");
+        peer_borrow = mode && !std::strcmp(mode, "4096") && Tmax == 1024 && pp_max == 4096 &&
+                      nc_device_sm_version(peer_dev) == 61;
+    }
+#endif
     if (acfg.gdp_wy) {
         gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
         CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
@@ -2071,7 +2081,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #if !defined(STRATA_USE_HIP)
     use_pp_dp4a = Tmax >= 32 && arch.sm >= 61 && pp_dp4a_requested(acfg.pp_dp4a);
     pp_dp4a_x16 = pp_x16_requested(arch.cls);
-    if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(Tmax, pp_dp4a_x16));
+    if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(peer_borrow ? pp_max : Tmax, pp_dp4a_x16));
     bf16_f32_stream = (arch.sm < 70 && acfg.bf16_f32) ? st : nullptr;
     if (f16tc) {
         // no VRAM of its own (a pool slot is worth more on a 11-16 GB card; decode must not change): the expert activation buffers are idle while a trunk GEMM
@@ -3443,7 +3453,15 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
         : (double)arch.vram_bytes / 1073741824.0;
     if (!std::getenv("NCX_PP_CHUNK") && eff_vram_gib < 7.5) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    const bool staged = peer && peer_borrow && peer_pool && !peer->p2p();
+    if (tmax <= 8 || (!staged && (!pp_cls_ok("NCX_PP_CHUNK") || peer)) ||
+        tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    // The layer-major prefill path has no peer dispatch. Use the normal
+    // layer loop and its existing pair staging slots on both cards.
+    if (staged) {
+        if (n_tokens <= tmax) return tmax;
+        allow_super = false;
+    }
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = eff_vram_gib < 10.5;
@@ -3453,7 +3471,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
-    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
+    const int stage_n = staged ? 0 : std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(std::max(pp_max, tmax), n_tokens);
     // Align chunk size T to multiple of 64 when > tmax
@@ -3461,7 +3479,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     size_t row_need = 0;
     pp_saved.clear();
     row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });
-    pp_aliasing = true;
+    // The peer merge consumes xs.y after the mixer. Keep that output
+    // disjoint from mixer scratch in both the sizing and carving passes.
+    pp_aliasing = !staged;
     for (;;) {
         dmode = 1; arena_used = 0;
         alloc_row_scratch((size_t)T);
@@ -3472,7 +3492,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     }
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
-    if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
+    if ((double)(row_need + extra) > frac * (double)hot_span || (staged && T <= tmax)) return tmax;
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     // P07: only reserve/evict super_T buffers when allow_super is true (prefill_prompt / P15 serve super-batch).
@@ -3538,7 +3558,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     arena_cap = hot_end - start - extra;
     arena_used = 0;
     dmode = 2;
-    pp_aliasing = true;
+    pp_aliasing = !staged;
     alloc_row_scratch((size_t)T);
     pp_aliasing = false;
     const int pf_half = std::max(1, tier.nscratch / 2);

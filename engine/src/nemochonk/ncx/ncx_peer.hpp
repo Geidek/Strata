@@ -48,6 +48,7 @@ public:
     // dev0/dev1: CUDA device ids; st0: the engine's stream on dev0; xs0: the engine's expert scratch on dev0.
     // Allocates the peer-side scratch only; shards are uploaded by load_shards().
     bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool = false);
+    void limit_staged_workspace() { tile_rows_ = 1024; }
     // free bytes on dev1 after init() (what the peer shard may use)
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
@@ -87,6 +88,7 @@ private:
     uint32_t* d_c1_ = nullptr;
     void* gexec1_[kDirectMaxT + 1] = {};  // cudaGraphExec_t of the peer card's token, per T
     int dev0_ = 0, dev1_ = 1, tmax_ = 0, n_exp_ = 512, n_moe_ = 0;
+    int tile_rows_ = 0;
     bool p2p_ = false;
     uint64_t shard_bytes_[2] = {0, 0};
     // peer (dev1) side

@@ -913,7 +913,7 @@ class Tuner:
             r.pairs = len(ratios)
             r.faster_pairs = sum(1 for x in ratios if x > 1.0)
             r.gain_pct = round(100 * (statistics.median(ratios) - 1.0), 1) if ratios else 0.0
-            if o.use in ("input", "balanced") or "NCX_TMAX" in chosen_env:
+            if o.use in ("input", "balanced") or "NCX_TMAX" in chosen_env or "NCX_PEER_WORKSPACE" in chosen_env:
                 pps = [metric(c, "prompt") / metric(b, "prompt") for b, c in final_pairs
                        if metric(b, "prompt") and metric(c, "prompt")]
             r.gain_pp_pct = round(100 * (statistics.median(pps) - 1.0), 1) if pps else 0.0
@@ -1239,6 +1239,13 @@ def verify_dispatch(eng, env):
             continue
         if env.get(switch) == "1" and marker not in eng.log_text():
             raise StartFailed("UNSUPPORTED", f"the engine did not use {switch}")
+    if env.get("NCX_PEER_WORKSPACE") == "4096":
+        # A low-memory fallback can start normally without lending any slots.
+        import re
+        log = eng.log_text()
+        chunks = re.findall(r"\[pp-pool\] prefill chunk (\d+) .*decode 1024\)", log)
+        if not (any(1024 < int(n) <= 4096 for n in chunks) and re.search(r"\[pp-pool\] restored [1-9]\d* experts", log)):
+            raise StartFailed("UNSUPPORTED", "the Nano prompt workspace could not borrow and return expert slots")
     if env.get("NCX_PP_READERS") == "6" and "[ncx] prefill readers: 6" not in eng.log_text():
         raise StartFailed("UNSUPPORTED", "six Nano prefill readers were not active")
 

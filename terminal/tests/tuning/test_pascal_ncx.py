@@ -263,6 +263,46 @@ class NanoTuning(TestCase):
                 self.assertEqual(result.gain_pp_pct, 56.2 if use == "balanced" else 68.0)
                 self.assertEqual(result.answers["class"], "placement")
 
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_workspace_requires_live_borrow_and_restore_on_staged_pascal(self):
+        from strata_control.tune_session import StartFailed
+
+        key = tune_ncx.WORKSPACE
+        ctx = self._worker_ctx()
+        ctx.capabilities |= {"ncx_router", "ncx_staging", "ncx_batch"}
+        ctx.allow_placement = True
+        log = LOG.replace("table: GTX", "table: GTX, tmax 1024, experts int8")
+        ctx.facts = parse_facts(log)
+
+        def trials(mode="thorough"):
+            return [p for p in tune_knobs.plan_arms(ctx, mode=mode)[0] if key in p.env]
+
+        self.assertFalse(trials())
+        ctx.capabilities |= {"ncx_workspace"}
+        trial, = trials()
+        self.assertEqual(trial.env[key], "4096")
+        self.assertEqual(trial.arm.answer, "placement")
+        self.assertTrue(tune_ncx.scheduler_only({"env": trial.env}))
+        self.assertFalse(tune_ncx.scheduler_only({"env": {**trial.env, tune_ncx.TMAX: "4096"}}))
+        self.assertFalse(tune_ncx.staged_policy_matches(ctx.facts, trial.env))
+        startup = log + "\n[ncx] staged peer workspace: transport 4096, tile 1024, borrow 4096"
+        self.assertTrue(tune_ncx.staged_policy_matches(parse_facts(startup), trial.env))
+        eng = mock.Mock()
+        begin = "\n[pp-pool] prefill chunk 3916 (super 3916, S=1, decode 1024)"
+        end = "\n[pp-pool] restored 755 experts"
+        for partial in ("", begin, end, begin.replace("3916", "1024") + end, begin + end.replace("755", "0")):
+            eng.log_text.return_value = startup + partial
+            with self.assertRaises(StartFailed):
+                autotune.verify_dispatch(eng, {key: "4096"})
+        eng.log_text.return_value = startup + begin + end
+        autotune.verify_dispatch(eng, {key: "4096"})
+        self.assertFalse(trials("quick"))
+        for override in (key, tune_ncx.TMAX, "NCX_PP_CHUNK", "NCX_PP_STAGE", "NCX_PP_FRAC", "NCX_GROUPED_DP4A"):
+            with mock.patch.dict(os.environ, {override: "0"}):
+                self.assertFalse(trials())
+        ctx.allow_placement = False
+        self.assertFalse(trials())
+
     def _worker_ctx(self):
         ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(),
                                            system={"gpus": []})

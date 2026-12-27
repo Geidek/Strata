@@ -168,6 +168,15 @@ a saved launch preset. The tuner skips a
 clamped block or a run that automatically reduced KV precision. Explicit
 `--tmax` and `NCX_TMAX` values take precedence. Replies can differ.
 
+On Windows, a native sm_61 pack with a compatible engine can also test
+`NCX_PEER_WORKSPACE=4096` in the same placement search. The main GPU keeps
+1024 rows of permanent workspace and temporarily uses expert slots for larger
+text prompts. The helper computes at most 1024 rows at once and returns the
+rows in token order. Restoring the main GPU's experts counts towards prompt
+time. If the pool is too small, the engine can still serve smaller chunks.
+The tuner requires a real borrow and restore before scoring the run. Prompts
+with new images keep the normal workspace. Vision and KV settings stay unchanged.
+
 With a host-staged peer pool on Pascal, Quick and Thorough can also try
 `NCX_PEER_CPU_FIRST=1` with the CPU wakeup and GPU overlap switches. During
 single-token decode this starts CPU misses before uploading the resident
