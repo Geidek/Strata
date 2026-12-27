@@ -9,6 +9,11 @@ import sys
 WAIT = "NCX_CPU_ATOMIC_WAIT"
 OVERLAP = "NCX_PEER_OVERLAP"
 RAM_KEEP = "NCX_RAM_KEEP_GIB"
+# Setting the worker count explicitly changes NCX's automatic miss policy. Keep
+# both caps and admission at the measured six-thread values for this comparison.
+WORKERS = "NCX_CPU_EXPERTS"
+WORKER_ENV = {WORKERS: "8", "NCX_CPU_MAX_PINNED": "12", "NCX_CPU_MAX_PAGEABLE": "12", "NCX_CPU_ADMIT": "2"}
+
 RAM_OVERRIDES = (RAM_KEEP, "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB", "STRATA_RAM_KEEP_GIB")
 
 
@@ -28,11 +33,22 @@ def supported(exe) -> bool:
 def scheduler_only(settings: dict) -> bool:
     """Never replay Flash-Next flags or per-request changes on NCX."""
     env = settings.get("env") or {}
+    if isinstance(env, dict) and WORKERS in env:
+        if env.get(WAIT) != "1" or env.get(OVERLAP) != "1" or any(env.get(k) != v for k, v in WORKER_ENV.items()):
+            return False
+        env = {k: v for k, v in env.items() if k not in WORKER_ENV}
     return (not settings.get("args") and not settings.get("per_request")
             and isinstance(env, dict)
             and (RAM_KEEP not in env or (env[RAM_KEEP] in ("7", "8") and (WAIT in env or OVERLAP in env)))
             and all(k in (WAIT, OVERLAP, "NCX_PP_X16") and v in ("0", "1")
                     for k, v in env.items() if k != RAM_KEEP))
+
+
+def worker_policy_matches(facts, threads: int) -> bool:
+    """Match the actual NCX startup policy, even when an engine ignores a switch."""
+    return (facts.get("ncx_cpu_threads") == threads and facts.get("ncx_cpu_admit") == 2
+            and facts.get("ncx_cpu_caps") == [12, 12]
+            and all(facts.get(k) for k in ("ncx_async_promo", "ncx_staged_pool", "ncx_pascal")))
 
 
 def arms(ctx, mode):
@@ -71,6 +87,13 @@ def arms(ctx, mode):
 
     if wait and overlap:
         add("wait_overlap", "Wake CPU workers on completion and overlap both GPUs", {WAIT: "1", OVERLAP: "1"})
+        if (mode == "thorough" and "ncx_workers" in ctx.capabilities
+                and ctx.logical_threads == 12 and not ctx.hybrid_cpu
+                and worker_policy_matches(ctx.facts, 6)
+                and not any(k in fixed for k in WORKER_ENV)
+                and not any(a.partition("=")[0] == "--cpu-experts" for a in ctx.base_args)):
+            add("workers8", "Use eight CPU threads with the same expert placement",
+                {WAIT: "1", OVERLAP: "1", **WORKER_ENV})
     if wait:
         add("wait", "Wake CPU workers on completion", {WAIT: "1"})
     if overlap and (mode == "thorough" or not wait):

@@ -360,6 +360,8 @@ def auto(a: argparse.Namespace) -> int:
         ctx.capabilities = frozenset({"ncx"})
         if tune_ncx.has_switches(exe, tune_ncx.RAM_KEEP):
             ctx.capabilities |= {"ncx_ram_keep"}
+        if opts.mode == "thorough" and tune_ncx.has_switches(exe, *tune_ncx.WORKER_ENV):
+            ctx.capabilities |= {"ncx_workers"}
         opts.per_request = False
     elif (backend == "cuda" and ctx.gpu_count == 2 and concurrency == 1
           and str(cfg.get("parallel") or 1) == "1" and "--ple-gguf" in ctx.base_args
