@@ -127,6 +127,41 @@ class ParsingTest(unittest.TestCase):
         self.assertTrue(f["hybrid_experts"])
         self.assertTrue(parse_facts("resident RAM mode on")["resident_ram"])
 
+    def test_cuda_wddm_and_prompt_lend_facts(self):
+        facts = parse_facts(
+            "FileExpertSource: WDDM shared segment: 13.50 GiB left on the tightest GPU\n"
+            "FileExpertSource: the complement is limited by the WDDM shared segment: 13.50 -> 11.16 GiB\n"
+            "strata serve: lend sizing: the prompt path borrows 1627 slots (ring 96 slots at chunk 4096), "
+            "1627 of them keep their experts in RAM too\n"
+            "FileExpertSource: the split stages lend 1627 slots to the prompt path: "
+            "1627 keep their experts in RAM too (3.04 GiB)\n"
+        )
+        self.assertTrue(facts["wddm_limited"])
+        self.assertTrue(facts["split_lend"])
+        self.assertEqual(facts["lend_slots"], 1627)
+        self.assertEqual(facts["lend_backed"], 1627)
+        self.assertFalse(facts["expert_spill"])
+
+    def test_unbacked_stage_lends_and_file_tier_report_mark_expert_spill(self):
+        stage_facts = parse_facts(
+            "FileExpertSource: WDDM shared segment: 13.50 GiB left on the tightest GPU\n"
+            "FileExpertSource: the split stages lend 1627 slots to the prompt path: "
+            "1599 keep their experts in RAM too (3.04 GiB)\n"
+        )
+        self.assertFalse(stage_facts["wddm_limited"])
+        self.assertEqual(stage_facts["lend_slots"], 1627)
+        self.assertEqual(stage_facts["lend_backed"], 1599)
+        self.assertTrue(stage_facts["expert_spill"])
+
+        budget_facts = parse_facts(
+            "FileExpertSource: RAM budget 8.54 GiB: 2753 of the 10.58 GiB of experts the GPU cache does not hold, "
+            "by profile rank; the rest are read from the files\n"
+        )
+        self.assertTrue(budget_facts["expert_spill"])
+        full = parse_facts("the rest are read from the files\n"
+                           "strata serve: expert tiers: GPU 900 hits; since the start RAM 800 blobs, files 0 blobs")
+        self.assertFalse(full["expert_spill"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import threading
 import unittest
+from unittest import mock
 
 from strata_control import autotune, tune_knobs
 from strata_control.tune_session import StartFailed
 
-from tests.tuning.stub_session import FakeClock, StubSession, flag
+from tests.tuning.stub_session import FakeClock, StubEngine, StubSession, flag
 
 BASE = ["--pack", "P", "--native", "m.gguf", "--expert-cache", "auto", "--prefill", "auto", "--spec", "4",
         "--spec-min-p", "0.5", "--mtp", "D", "--max-context", "131072", "--kv", "int8", "--kv-resident", "32768",
@@ -215,6 +216,102 @@ class RulesTest(unittest.TestCase):
         self.assertIsNone(tune_knobs.dynamic_value("workers-2", c))          # never two below (spec 6.2 C)
         c.facts = {"workers": 2}
         self.assertIsNone(tune_knobs.dynamic_value("workers-1", c))
+
+
+@mock.patch.object(tune_knobs.sys, "platform", "win32")
+class ExpertCacheTest(unittest.TestCase):
+    facts = {"resident_ram": True, "expert_spill": True, "lend_slots": 1627, "lend_backed": 1627, "split_lend": True}
+    balanced = {tune_knobs.HEADROOM: "4", tune_knobs.PIN: "0", tune_knobs.LEND: "80"}
+
+    def context(self, **kw):
+        cfg = {"args": BASE + ["--expert-profile", "rank.bin", "--vision"], "gpu": [0, 1], **kw}
+        ctx = autotune.context_from_config(cfg, engine_backend="cuda", opts=autotune.Options(), system={"gpus": []})
+        ctx.facts = dict(self.facts)
+        return ctx
+
+    def test_only_applicable_policies_and_no_manual_overrides(self):
+        ctx = self.context()
+        planned, _ = tune_knobs.plan_arms(ctx)
+        self.assertEqual(planned[0].env, self.balanced)
+        failed = {planned[0].arm.id}
+        ctx.facts["cache_headroom"] = 6
+        retry, _ = tune_knobs.plan_arms(ctx, history_bad=failed)
+        self.assertEqual(retry[0].env, {**self.balanced, tune_knobs.HEADROOM: "6"})
+        deep = tune_knobs.cache_arms(ctx, "thorough")
+        self.assertIn("0", [a.env.get(tune_knobs.LEND) for a in deep])
+        self.assertEqual(len(deep), len({tune_knobs.signature({}, a.env) for a in deep}))
+        fixed = self.context(env={tune_knobs.HEADROOM: "7"})
+        with mock.patch.dict("os.environ", {tune_knobs.PIN: "1"}):
+            self.assertTrue(all(set(a.env) == {tune_knobs.LEND} for a in tune_knobs.cache_arms(fixed, "thorough")))
+        for excluded in (self.context(env=self.balanced), self.context(ui_resource_profile="work")):
+            self.assertFalse(tune_knobs.cache_arms(excluded, "thorough"))
+        for changes in ({"backend": "hip"}, {"family": "qwen36"}, {"goal": "room"},
+                        {"facts": {"resident_ram": True}}, {"facts": {**self.facts, "cache_ram_ok": False}}):
+            other = self.context()
+            vars(other).update(changes)
+            self.assertFalse(tune_knobs.cache_arms(other, "quick"))
+        for other in (self.context(gpu=1), self.context()):
+            if other.gpu_count == 2:
+                other.facts["split_lend"] = False  # selected two but the model actually fits on one
+            arms = tune_knobs.cache_arms(other, "thorough")
+            self.assertTrue(arms and all(tune_knobs.LEND not in a.env for a in arms))
+
+    def test_real_plan_requires_repeated_gain_prompt_and_ram(self):
+        ctx = self.context()
+        def speed(a, env, tune=None):
+            if env == self.balanced:
+                return 45 if tune else 55
+            return 54 if tune and tune.get("spec_min_p") == 0.7 else 50
+        original = StubEngine.measure
+        for pp, free, win in ((600, 4500, True), (550, 4500, False), (None, 4500, False), (600, 3200, False)):
+            def measure(engine, spec):
+                result = original(engine, spec)
+                result.pp_long_tok_s = pp if engine.env == self.balanced else 600
+                result.min_avail_mib = free if engine.env == self.balanced else 8100
+                return result
+            with self.subTest(pp=pp, free=free), mock.patch.object(StubEngine, "measure", measure):
+                t, session, result = run_tuner(speed, ctx=ctx, session_kw={"facts": self.facts, "noise": 0.0})
+                self.assertEqual(t._spec().long_tokens, 16384)
+                self.assertEqual(t._spec(confirming=True).long_tokens, 98304)
+                self.assertEqual(result.settings["env"], self.balanced if win else {})
+                if win:
+                    self.assertEqual(result.settings["per_request"], {})  # slower on this cache
+                    self.assertGreaterEqual(sum(e == self.balanced for _, e in session.runs), 2)
+
+    def test_one_off_sweep_is_charged_once(self):
+        def sweep(tuner, engine):
+            tuner.clock.sleep(200)
+            return []
+        with mock.patch.object(autotune.Tuner, "_per_request_stage", sweep):
+            _, _, result = run_tuner(speed_with({}), opts=autotune.Options(budget_s=700), session_kw={"run_s": 90})
+        self.assertEqual(result.arms[0]["pairs"], 2)
+        self.assertEqual(result.seconds, 650)
+
+    def test_only_spend_measured_spare_ram_and_never_call_a_failed_comparison_fastest(self):
+        opts = autotune.Options(budget_s=500)
+        _, _, result = run_tuner(speed_with({}), ctx=self.context(), opts=opts, session_kw={
+            "facts": self.facts, "avail": 20000, "rss": lambda a, e: 17000 if e else 13703})
+        self.assertEqual(result.arms[0]["env"][tune_knobs.HEADROOM], "6")
+        self.assertEqual(result.arms[0]["status"], "failed")
+        self.assertEqual(result.outcome, "inconclusive")
+        self.assertEqual(result.settings["env"], {})
+
+    def test_incomplete_thorough_confirmation_is_never_saved(self):
+        speed = speed_with({("--kv-resident", "65536"): 1.10})
+        with mock.patch.object(autotune.Tuner, "_confirm", return_value=[]):
+            _, _, result = run_tuner(speed, opts=autotune.Options(mode="thorough", per_request=False))
+        self.assertEqual(result.outcome, "inconclusive")
+        self.assertEqual(result.settings["args"], {})
+
+    def test_gain_below_drift_threshold_does_not_confirm_a_fastest_preset(self):
+        rates = iter([53.6, 57.1, 56.1, 54.6, 51.7])
+        def start(args, env):
+            self.rate = next(rates)
+        _, _, result = run_tuner(lambda *a: self.rate, opts=autotune.Options(per_request=False),
+                                 session_kw={"fail": start, "noise": 0.0})
+        self.assertEqual(result.reason_code, "noise_limited")
+        self.assertIn("7.1%", result.message)
+        self.assertEqual(result.settings["args"], {})
 
 
 class TunerTest(unittest.TestCase):
@@ -472,6 +569,54 @@ class TunerTest(unittest.TestCase):
         self.assertAlmostEqual(m, 200.0)
         self.assertEqual(autotune.metric({"decode_tok_s": 100.0, "pp_tok_s": 400.0}, "chat"), 100.0)
 
+    def _noisy_run(self, speeds, *, budget=3600, candidate=47.7):
+        # One speed per engine start, including all five decodes on that start.
+        values = iter(speeds)
+        speed = None
+
+        def start(args, env):
+            nonlocal speed
+            speed = next(values) if args == BASE else candidate
+            if isinstance(speed, StartFailed):
+                return speed
+
+        opts = autotune.Options(mode="thorough", budget_s=budget, per_request=False)
+        plans, _ = tune_knobs.plan_arms(make_ctx(), mode="thorough")
+        with mock.patch.object(autotune, "plan_candidates", return_value=(plans[:1], [])):
+            _, _, result = run_tuner(lambda *args: speed, opts=opts, session_kw={"fail": start, "noise": 0.0})
+        return result
+
+    def test_one_baseline_outlier_gets_one_retry_without_changing_the_win_gate(self):
+        original = [45.3, 49.2, 44.5, 44.1]
+        result = self._noisy_run(original + [44.7])
+        self.assertEqual(result.outcome, "default_confirmed", result.notes)
+        self.assertEqual(result.noise["base_runs"], original)
+        self.assertEqual(result.noise["outlier_tok_s"], 49.2)
+        self.assertTrue(result.noise["recovered"])
+        self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
+        self.assertEqual(sum(t["label"] == "noise retry baseline" for t in result.trials), 1)
+        self.assertEqual(result.arms[0]["pairs"], 3)
+        self.assertEqual(result.noise["threshold_pct"], 17.2)
+
+    def test_noise_retry_cannot_hide_drift_more_outliers_or_failure(self):
+        for speeds in ([49.0, 45.0, 44.0, 44.0, 45.0], [45.3, 49.2, 48.5, 44.1, 44.7],
+                       [45.3, 49.2, 44.5, 44.1, 50.0], [45.3, 49.2, 44.5, 44.1, StartFailed("OOM", "out of memory")]):
+            with self.subTest(speeds=speeds):
+                result = self._noisy_run(speeds)
+                self.assertEqual(result.outcome, "inconclusive")
+                self.assertEqual(result.reason_code, "noisy")
+                self.assertFalse(result.noise.get("recovered"))
+                self.assertIn("retry_status", result.noise)
+
+    def test_no_retry_without_time_or_when_a_setting_won(self):
+        speeds = [45.3, 49.2, 44.5, 44.1]
+        limited = self._noisy_run(speeds, budget=650)
+        self.assertEqual(limited.reason_code, "noisy")
+        self.assertNotIn("retry_status", limited.noise)
+        winner = self._noisy_run(speeds + [45.0] * 5, candidate=65.0)
+        self.assertEqual(winner.outcome, "improved")
+        self.assertNotIn("retry_status", winner.noise)
+
 
 class DecisionRulesTest(unittest.TestCase):
     def test_threshold_follows_the_noise(self):
@@ -496,6 +641,20 @@ class RecheckTest(unittest.TestCase):
         out = autotune.recheck(s, BASE, self._preset(), ctx=make_ctx())
         self.assertEqual(out["verdict"], "keep")
         self.assertEqual(len(s.runs), 1)
+
+    def test_cache_recheck_measures_the_same_long_prompt(self):
+        preset = self._preset()
+        preset["settings"]["env"] = {tune_knobs.PIN: "0"}
+        preset["measured"].update(pp_long_tok_s=700, long_tokens=16384)
+        s = StubSession(model=lambda *args: 60, noise=0)
+        original = StubEngine.measure
+        def slower(engine, spec):
+            self.assertEqual(spec.long_tokens, 16384)
+            run = original(engine, spec)
+            run.pp_long_tok_s = 500
+            return run
+        with mock.patch.object(StubEngine, "measure", slower):
+            self.assertEqual(autotune.recheck(s, BASE, preset, ctx=make_ctx())["verdict"], "retune")
         self.assertEqual(flag(s.runs[0][0], "--host-core"), "last")
 
     def test_retune_suggested_when_slower(self):

@@ -202,6 +202,7 @@ class Tuner:
         self.base_args = list(base_args)
         self.base_env = dict(base_env)
         self.ctx = ctx
+        self.ctx.fixed_env.update(base_env)
         self.o = options.resolved()
         self.progress = progress or (lambda p: None)
         self.cancel = cancel or threading.Event()
@@ -247,6 +248,42 @@ class Tuner:
 
     def _avg_run(self) -> float:
         return statistics.mean(self.run_times) if self.run_times else 150.0
+
+    def _retry_noisy_baseline(self, spec: RequestSet, values: list[float]) -> bool:
+        """Check one possible outlier only after the comparison found no winner.
+
+        Keep the original pairs, spread and win threshold intact. The first
+        baseline anchors the comparison and the new measurement must agree.
+        """
+        if self.storm or len(values) < 3 or not all(math.isfinite(x) and x > 0 for x in values):
+            return False
+        self._check_cancel()
+        if self._over_budget(reserve_s=self._avg_run()):
+            self.result.notes.append("not enough time remained to recheck the baseline")
+            return False
+
+        self.planned_runs += 1
+        self._say("retry", "The speeds varied widely. Measuring your current settings once more.")
+        # _run rechecks free memory and competing work under the engine lock.
+        base = self._run(self.base_args, {}, spec, "noise retry baseline")
+        self._check_cancel()
+        retry = metric(base, self.o.use) if base.status == "PASS" else None
+        noise = self.result.noise
+        noise["retry_status"] = base.status
+        if not retry or not math.isfinite(retry) or retry <= 0:
+            return False
+        noise["retry_tok_s"] = round(retry, 2)
+        self.speeds.append({"label": "base retry", "tok_s": round(retry, 1)})
+        if abs(retry / values[0] - 1.0) > 0.03:
+            return False
+        for i in range(1, len(values)):
+            stable = values[:i] + values[i + 1:] + [retry]
+            spread = max(stable) / min(stable) - 1.0
+            if spread <= STAGE_GAP_NOISY:
+                noise.update(recovered=True, outlier_index=i, outlier_tok_s=round(values[i], 2),
+                             stable_spread=round(spread, 4))
+                return True
+        return False
 
     # ---- guards
     def _wait_for_quiet(self) -> None:
@@ -335,21 +372,26 @@ class Tuner:
                 raise StartFailed("SKIPPED", why)
             entered.append(self.clock())
 
+        point_time = 0.0
         try:
             with self.session.engine(args, env, pre_start=pre_start) as eng:
                 res = eng.measure(spec)
                 if points is not None and res.status == "PASS":
+                    start_points = self.clock()
                     points(eng)
+                    point_time = self.clock() - start_points
         except StartFailed as e:
             res = RunResult(status=e.status, reason=e.reason)
         dt = self.clock() - (entered[0] if entered else t0)          # the run itself, not the waiting before it
         if res.status != "SKIPPED":
-            self.run_times.append(dt)
+            # The one-off request sweep spends real budget but never repeats on a restart.
+            self.run_times.append(dt - point_time)
             self.done_runs += 1
             self.result.runs += 1
         res.wall_s = round(dt, 1)
         self.result.trials.append({"label": label, "args": args, "env": env, "status": res.status, "reason": res.reason,
                                    "decode_tok_s": res.decode_tok_s, "pp_tok_s": res.pp_tok_s,
+                                   "pp_long_tok_s": res.pp_long_tok_s, "min_avail_mib": res.min_avail_mib,
                                    "rss_peak_mib": res.rss_peak_mib, "load_s": res.load_s, "at": time.time()})
         return res
 
@@ -383,11 +425,14 @@ class Tuner:
                     "minutes": round(r.seconds / 60.0 - r.waited_s / 60.0, 1), "pairs": r.pairs, "faster_pairs": r.faster_pairs,
                     "not_tried": r.not_tried}
 
-    def _spec(self) -> RequestSet:
+    def _spec(self, *, confirming: bool = False) -> RequestSet:
         long_tokens = 0
         if self.ctx.context_tokens >= 65536:
             # long contexts mean long prompts: the chunk size (spec 4.3) only shows on a long one
             long_tokens = min(98304, int(0.75 * self.ctx.context_tokens))
+            if not confirming and self.ctx.backend == "cuda" and self.ctx.vram_mib < 24000 and "--expert-profile" in self.ctx.base_args:
+                # Sample several chunks without spending the whole search on one long prompt.
+                long_tokens = min(long_tokens, 32768 if self.o.mode == "thorough" else 16384)
         elif self.o.use == "coding" and self.o.mode == "thorough":
             long_tokens = min(28000, int(0.8 * self.ctx.context_tokens))
         return RequestSet(warmups=2 if self.o.mode == "thorough" else 1, decodes=5, decode_tokens=200,
@@ -427,7 +472,11 @@ class Tuner:
             return
         r.base = base1.to_dict()
         r.facts = dict(base1.facts)
-        self.ctx.facts = dict(base1.facts)
+        # Spend only whole GiB actually available above the RAM floor. A
+        # nominal 8 GiB Windows reserve can leave much less after warm-up.
+        spare = (base1.min_avail_mib or 0) - o.min_free_ram_mib
+        self.ctx.facts = {**base1.facts, "cache_ram_ok": spare >= 0,
+                          "cache_headroom": min(8, max(4, 8 - int(spare // 1024)))}
         if base1.vram_used_mib is not None and self.total_vram is None:
             cards = [g for g in self.system().get("gpus", []) if g.get("vram_total_mib")]
             self.total_vram = sum(g["vram_total_mib"] for g in cards) if cards else None
@@ -435,7 +484,11 @@ class Tuner:
         r.classes = tune_knobs.machine_classes(self.ctx)
 
         # ---- stage 2: plan the candidates for this machine; how many depends on the time chosen
-        planned, skipped = plan_candidates(self.ctx, o, history_bad=self.history_bad, left_s=o.budget_s - self._elapsed(), avg_run_s=self._avg_run())
+        confirm_spec = self._spec(confirming=True)
+        extra = (confirm_spec.long_tokens - spec.long_tokens) / max(1, base1.pp_long_tok_s or base1.pp_tok_s or 1)
+        confirm_s = 2 * o.confirm_pairs * (self._avg_run() + extra)
+        planned, skipped = plan_candidates(self.ctx, o, history_bad=self.history_bad,
+                                           left_s=o.budget_s - self._elapsed() - confirm_s, avg_run_s=self._avg_run())
         r.skipped = skipped
         per_arm = o.rounds or 2
         arms = [ArmReport(p.arm.id, p.arm.label, dict(p.args), dict(p.env), p.arm.answer) for p in planned]
@@ -443,7 +496,7 @@ class Tuner:
         by_use = {p.arm.id: ("prompt" if p.arm.metric == "prompt" else o.use) for p in planned}
         self.planned_runs = self.done_runs + per_arm * (len(planned) + 1) - 1 + 1 + (o.confirm_pairs or 0) * 2
         if not planned:
-            self._say("plan", "No other setting is worth trying on this PC")
+            self._say("plan", "No additional restart comparison fits this run")
 
         # ---- stage 3: interleaved rounds. Every round runs the base and each live candidate once, in a rotating order.
         round_runs: list[dict[str, RunResult]] = [{} for _ in range(per_arm)]
@@ -504,6 +557,11 @@ class Tuner:
                 if metric(res, o.use):
                     self.speeds.append({"label": p.arm.label, "tok_s": round(float(metric(res, o.use)), 1)})
                 over = self._memory_overrun(res, base1)
+                if any(k in p.env for k in tune_knobs.CACHE_ENV):
+                    if res.min_avail_mib is None or res.min_avail_mib < o.min_free_ram_mib:
+                        over = "could not verify enough free RAM for the expert cache"
+                    elif not res.pp_tok_s or (spec.long_tokens and not res.pp_long_tok_s):
+                        over = "prompt speed could not be measured without cached tokens"
                 if over:
                     rep.status, rep.reason = "failed", over
                     alive = [x for x in alive if x.arm.id != p.arm.id]
@@ -524,7 +582,8 @@ class Tuner:
         # ---- noise: the A/A gap between base runs, the drift against a final base run
         end_base: RunResult | None = None
         ran_any = any(len(v) for v in data.values())
-        if not self.storm and not self.cancel.is_set() and ran_any and not self._over_budget()                 and not self._ram_guard(0, "your current settings"):
+        if (not self.storm and not self.cancel.is_set() and ran_any and not self._over_budget()
+                and not self._ram_guard(0, "your current settings")):
             self._say("drift", "Measuring your current settings once more to check the PC did not drift")
             end_base = self._run(self.base_args, {}, spec, "base end")
             if end_base.status == "PASS":
@@ -540,6 +599,7 @@ class Tuner:
 
         # ---- evaluate the candidates
         winners: list[ArmReport] = []
+        noise_limited = False
         for p in planned:
             rep = by_id[p.arm.id]
             rows = data[p.arm.id]
@@ -565,63 +625,55 @@ class Tuner:
             if rep.status == "dropped":
                 continue
             rep.status = "tested"
-            if len(ratios) >= per_arm and is_win(ratios, pps, threshold=threshold):
-                rep.won = True
-                winners.append(rep)
+            if (len(ratios) >= per_arm and end_base is not None and end_base.status == "PASS"
+                    and self._validated(rows, rep.env, spec, um)):
+                if is_win(ratios, pps, threshold=threshold):
+                    rep.won = True
+                    winners.append(rep)
+                elif is_win(ratios, pps, threshold=1 + o.margin):
+                    noise_limited = True
         r.arms = [a.to_dict() for a in arms]
 
         if r.noise["noisy"] and not winners:
             r.notes.append(f"the PC was noisy ({spread * 100:.1f}% between identical runs)")
 
-        # ---- stage 4: stack the winners, then (thorough) confirm against the base with more pairs
+        # ---- stage 4: take one measured winner, then confirm against the base in thorough mode
         fu = o.use
         chosen_args: dict[str, Any] = {}
         chosen_env: dict[str, str | None] = {}
         final_pairs: list[tuple[RunResult, RunResult]] = []
         if winners:
             winners.sort(key=lambda a: a.ratio_decode or 0.0, reverse=True)
-            incumbent = [winners[0]]            # gains did not stack in three stacking runs (spec 1.10): the best single knob
+            best = winners[0]
             if len(winners) > 1:
                 r.notes.append("more than one setting helped; only the best one is kept because gains did not add up in the study")
-            for w in incumbent:
-                chosen_args.update(w.settings)
-                chosen_env.update(w.env)
-            fu = by_use[incumbent[0].id]
-            need_confirm = (o.confirm_pairs or 0) > 0
-            if need_confirm and not self._over_budget(reserve_s=2 * self._avg_run()):
-                n = o.confirm_pairs or 2
+            chosen_args, chosen_env = dict(best.settings), dict(best.env)
+            fu = by_use[best.id]
+            if o.confirm_pairs:
+                n = o.confirm_pairs
                 self._say("confirm", "Confirming the combined result against your current settings")
-                final_pairs = self._confirm(chosen_args, chosen_env, spec, n, fu)
+                final_pairs = self._confirm(chosen_args, chosen_env, confirm_spec, n, fu)
                 ratios = [metric(c, fu) / metric(b, fu) for b, c in final_pairs if metric(c, fu) and metric(b, fu)]
                 pps = [c.decode_tok_s / b.decode_tok_s for b, c in final_pairs if c.decode_tok_s and b.decode_tok_s] if fu == "prompt" \
                     else [c.pp_tok_s / b.pp_tok_s for b, c in final_pairs if c.pp_tok_s and b.pp_tok_s]
                 need = max(2, int(math.ceil(0.8 * len(ratios)))) if len(ratios) >= 5 else len(ratios)
-                if not (ratios and is_win(ratios, pps, threshold=threshold, need=need)):
-                    # the stack did not hold; fall back to the best single winner, which already won its own pairs
-                    if len(incumbent) > 1:
-                        r.notes.append("the combination did not beat the best single change; keeping the best single change")
-                        best = incumbent[0]
-                        chosen_args, chosen_env = dict(best.settings), dict(best.env)
-                        final_pairs = [(b, c) for b, c in data[best.id]]
-                    else:
-                        winners, chosen_args, chosen_env, final_pairs = [], {}, {}, []
-                        r.notes.append("the gain did not hold up in the confirmation, so nothing was changed")
-                else:
-                    pass
+                if (len(ratios) != n or not is_win(ratios, pps, threshold=threshold, need=need)
+                        or not self._validated(final_pairs, chosen_env, confirm_spec, fu)):
+                    if len(ratios) != n:
+                        r.outcome, r.reason_code = "inconclusive", "not_tried"
+                        r.message = "Confirmation was incomplete. No settings were saved."
+                    winners, chosen_args, chosen_env, final_pairs = [], {}, {}, []
+                    r.notes.append("the gain could not be confirmed safely, so it was not kept")
             else:
-                best = incumbent[0]
-                chosen_args, chosen_env = dict(best.settings), dict(best.env)
                 final_pairs = list(data[best.id])
-            if not final_pairs and winners:
-                final_pairs = list(data[winners[0].id])
 
         fu_final = fu
         # ---- per-request winners (found in the base engine): keep only the ones that won every round
         per_request_chosen = {row["key"]: row["value"] for row in r.per_request if row.get("won")}
-        if per_request_chosen and not self.storm and not self.cancel.is_set() and not self._over_budget(reserve_s=self._avg_run()):
+        if per_request_chosen and r.outcome != "inconclusive" and not self.storm and not self.cancel.is_set() and not self._over_budget(reserve_s=self._avg_run()):
             # a per-request win from one engine's quick points is only a candidate: confirm it in a fresh engine, 5 interleaved rounds
             self._say("confirm", "Confirming the settings that need no restart")
-            r.per_request_confirm = self._confirm_per_request(per_request_chosen, spec, threshold)
+            r.per_request_confirm = self._confirm_per_request(per_request_chosen, spec, threshold, chosen_args, chosen_env)
             if not r.per_request_confirm["ok"]:
                 r.notes.append("a per-request setting looked faster in the first test but did not hold in the confirmation, so it was not kept")
                 per_request_chosen = {}
@@ -639,14 +691,24 @@ class Tuner:
                 r.reason_code = "drift"
                 r.message = ("The PC changed speed while measuring (about %.0f%%), more than the gain found, so nothing "
                              "was changed. Try again when nothing else is running." % (drift * 100))
+        if self.storm or (ran_any and (end_base is None or end_base.status != "PASS" or not metric(end_base, o.use))):
+            chosen_args, chosen_env, winners, final_pairs, per_request_chosen = {}, {}, [], [], {}
+            r.outcome, r.reason_code = "inconclusive", "not_tried"
+            r.message = "Could not finish the comparison safely. No settings were saved."
+        time_limited = any("time you chose" in s["reason"] for s in skipped)
+        compared = any(a.pairs >= per_arm or (a.status == "dropped" and a.pairs) for a in arms)
         if r.outcome != "inconclusive":
             if chosen_args or chosen_env or per_request_chosen:
                 r.outcome = "improved"
-            elif r.noise["noisy"] and (spread > 2 * STAGE_GAP_NOISY):
+            elif spread > 2 * STAGE_GAP_NOISY and not (
+                    end_base is not None and end_base.status == "PASS"
+                    and any((a.status == "tested" and a.pairs >= per_arm) or (a.status == "dropped" and a.pairs) for a in arms)
+                    and self._retry_noisy_baseline(spec, mb)):
                 r.outcome = "inconclusive"
                 r.reason_code = "noisy"
                 r.message = "The PC was too noisy to tell settings apart, so nothing was changed. Try again when it is idle."
-            elif arms and not any(a.status in ("tested", "dropped", "failed") for a in arms) and not r.per_request:
+            elif not compared and (time_limited or (arms and not r.per_request)
+                                   or any(a.id.startswith("cache_") for a in arms)):
                 # candidates were planned but none could be measured (no free memory, no time): that is not "already the fastest"
                 r.outcome = "inconclusive"
                 r.reason_code = "not_tried"
@@ -660,8 +722,14 @@ class Tuner:
                     r.message = f"{r.not_tried} setting{'s' if r.not_tried != 1 else ''} could not be tried: not enough free memory"
                 else:
                     r.message = "Your current settings are already the fastest we found. Nothing was changed."
-                if r.noise.get("noisy") and not r.not_tried:
+                if r.noise.get("recovered") and not r.not_tried:
+                    r.message = "One measurement was an outlier. The repeat confirmed your usual speed. No setting reliably improved it."
+                elif r.noise.get("noisy") and not r.not_tried:
                     r.message += " (The PC was busy while measuring, so a small gain could be hidden.)"
+                if noise_limited and not r.noise.get("recovered"):
+                    r.reason_code = "noise_limited"
+                    r.message = (f"Speeds varied between starts. No gain cleared the {r.noise['threshold_pct']}% "
+                                 "required to rule out that variation. Your settings were kept.")
         r.settings = {"args": chosen_args, "env": chosen_env, "per_request": per_request_chosen}
         cls, fields = "exact", []
         for rep in arms:
@@ -690,8 +758,9 @@ class Tuner:
             c_runs = [c for _, c in final_pairs]
             r.chosen = {"decode_tok_s": round(statistics.median([c.decode_tok_s for c in c_runs if c.decode_tok_s]), 2)
                         if any(c.decode_tok_s for c in c_runs) else None,
+                        "long_tokens": (confirm_spec if o.confirm_pairs else spec).long_tokens,
                         # #5324: the 4K prompt's speed is what a recheck measures again, so it is the one kept as pp4k; the long prompt's
-                        # (a 96K prompt of the quick tune) is kept apart, never in its place
+                        # is kept apart, never in its place
                         "pp_tok_s": round(statistics.median([c.pp_tok_s for c in c_runs if c.pp_tok_s]), 1)
                         if any(c.pp_tok_s for c in c_runs) else None,
                         "pp_long_tok_s": round(statistics.median([c.pp_long_tok_s for c in c_runs if c.pp_long_tok_s]), 1)
@@ -710,6 +779,18 @@ class Tuner:
         self._say("done", r.message or "Done")
 
     # ---- helpers
+    def _validated(self, rows: list[tuple[RunResult, RunResult]], env: dict[str, Any], spec: RequestSet, use: str) -> bool:
+        """A storage win needs measured RAM and both prompt rates, including after a fresh start."""
+        cache = any(k in env for k in tune_knobs.CACHE_ENV)
+        if cache and any(c.min_avail_mib is None or c.min_avail_mib < self.o.min_free_ram_mib
+                         or not (b.pp_tok_s and c.pp_tok_s) for b, c in rows):
+            return False
+        if spec.long_tokens and use != "prompt":
+            rates = [c.pp_long_tok_s / b.pp_long_tok_s for b, c in rows if b.pp_long_tok_s and c.pp_long_tok_s]
+            if (cache and len(rates) != len(rows)) or (rates and statistics.median(rates) < 0.98):
+                return False
+        return True
+
     def _memory_overrun(self, res: RunResult, base: RunResult) -> str | None:
         """A candidate that takes more memory than the base the user asked for is not a candidate (their wish, 20% left
         for work, is a promise about memory)."""
@@ -746,7 +827,9 @@ class Tuner:
                 self._say("confirm", f"Confirming (pair {i + 1} of {pairs})")
                 runs[who] = self._run(cand_args if who == "cand" else self.base_args, env if who == "cand" else {}, spec,
                                       f"confirm {who} {i + 1}")
-            if runs["cand"].status == "PASS" and runs["base"].status == "PASS":
+                if runs[who].status != "PASS":
+                    return out
+            if not self._memory_overrun(runs["cand"], runs["base"]):
                 use = use or self.o.use
                 if metric(runs["cand"], use) and metric(runs["base"], use):
                     out.append((runs["base"], runs["cand"]))
@@ -809,7 +892,8 @@ class Tuner:
             row["won"] = best.get(row["key"]) is row
         return rows
 
-    def _confirm_per_request(self, chosen: dict[str, Any], spec: RequestSet, threshold: float) -> dict[str, Any]:
+    def _confirm_per_request(self, chosen: dict[str, Any], spec: RequestSet, threshold: float,
+                             args: dict[str, Any], env: dict[str, str | None]) -> dict[str, Any]:
         """5 interleaved rounds in a fresh engine of the chosen per-request settings against the engine's own choice (two decodes
         each, the order alternating). Kept only if the median ratio beats the threshold in at least 4 of 5 rounds."""
         ratios: list[float] = []
@@ -826,8 +910,14 @@ class Tuner:
                 if got["d"] and got["t"]:
                     ratios.append(statistics.mean(got["t"]) / statistics.mean(got["d"]))
 
-        res = self._run(self.base_args, {}, spec, "confirm per-request", points=points)
-        ok = res.status == "PASS" and len(ratios) == 5 and sum(1 for x in ratios if x > 1.0) >= 4 \
+        # A request knob that helped on the base may regress on the winning cache policy.
+        res = self._run(tune_knobs.apply_to_argv(self.base_args, args), env, spec, "confirm per-request", points=points)
+        safe = res.status == "PASS" and not self._memory_overrun(res, self.base_runs[0])
+        if any(k in env for k in tune_knobs.CACHE_ENV) and (
+                not safe or res.min_avail_mib is None or res.min_avail_mib < self.o.min_free_ram_mib):
+            self.storm = True
+        ok = safe and not self.storm \
+            and len(ratios) == 5 and sum(1 for x in ratios if x > 1.0) >= 4 \
             and statistics.median(ratios) >= threshold
         return {"ok": ok, "ratios": [round(x, 4) for x in ratios], "ratio": round(statistics.median(ratios), 4) if ratios else None,
                 "status": res.status}
@@ -837,12 +927,12 @@ class Tuner:
 
 def plan_candidates(ctx: tune_knobs.Context, o: Options, *, history_bad: set[str] | None = None, left_s: float | None = None,
                     avg_run_s: float = 150.0) -> tuple[list[tune_knobs.PlannedArm], list[dict[str, str]]]:
-    """The candidates a tune measures, in order, and the ones it leaves out with the reason: the machine's (tune_knobs.plan_arms), then, in the quick
-    tune, only as many as fit the time left (``left_s``, at ``avg_run_s`` an engine run). The run (Tuner) and `strata tune auto --plan` (#5232) both
-    use this one function, so the preview lists what the run then measures."""
+    """The candidates a tune measures, in order, and the ones it leaves out with the reason: the machine's (tune_knobs.plan_arms), then
+    only as many as fit the time left after reserving confirmation (``left_s``, at ``avg_run_s`` an engine run).
+    The run and the preview use this one function."""
     planned, skipped = tune_knobs.plan_arms(ctx, mode=o.mode, history_bad=history_bad)
     per_arm = o.rounds or 2
-    if o.mode == "thorough":
+    if o.mode == "thorough" and left_s is None:
         n_arms = len(planned)
     else:
         left = int(((o.budget_s or 1200.0) if left_s is None else left_s) / max(1.0, avg_run_s))
@@ -858,7 +948,8 @@ def preview(ctx: tune_knobs.Context, o: Options, *, history_bad: set[str] | None
     candidates is the run's own: the budget less the first run (your current settings). The first run's measurements are not known yet (a setting that
     depends on them is planned from the configuration alone)."""
     o = o.resolved()
-    planned, skipped = plan_candidates(ctx, o, history_bad=history_bad, left_s=o.budget_s - avg_run_s, avg_run_s=avg_run_s)
+    planned, skipped = plan_candidates(ctx, o, history_bad=history_bad,
+                                       left_s=o.budget_s - (1 + 2 * o.confirm_pairs) * avg_run_s, avg_run_s=avg_run_s)
     per_arm = o.rounds or 2
     runs = 1 + per_arm * (len(planned) + 1) - 1 + 1 + (o.confirm_pairs or 0) * 2 if planned else 1
     return {"mode": o.mode, "try": [{"id": p.arm.id, "label": p.arm.label} for p in planned], "left_out": list(skipped),
@@ -924,12 +1015,13 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         except Exception:  # noqa: BLE001
             arch = None
     return tune_knobs.Context(
-        backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used)),
+        backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used) if cards else len(wanted or [])),
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
-        allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args)
+        allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args,
+        fixed_env=set(cfg.get("env") or {}), work_profile=cfg.get("ui_resource_profile") == "work")
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)
@@ -952,6 +1044,9 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
     args = tune_knobs.apply_to_argv(base_args, s.get("args") or {})
     env = dict(s.get("env") or {})
     spec = RequestSet(warmups=1, decodes=3, decode_tokens=200, pp_tokens=4096 if ctx.context_tokens >= 6000 else 1024, long_tokens=0)
+    cache = any(k in env for k in tune_knobs.CACHE_ENV)
+    if cache and stored.get("pp_long_tok_s") and stored.get("long_tokens"):
+        spec.long_tokens = min(int(stored["long_tokens"]), 98304, int(0.8 * ctx.context_tokens))
     if ctx.backend == "sycl":
         spec.pp_tokens = 0                         # the A750's 4K prompt takes a minute: decode only (8.3)
     out: dict[str, Any] = {"verdict": "inconclusive", "request_set": RECHECK_SET_NAME, "notes": []}
@@ -981,6 +1076,12 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
             # recheck cannot be compared with it, so its prompt speed is not judged (answers and memory still are); a new tune writes both
             sp = None
         problems: list[str] = []
+        if cache and (run.min_avail_mib is None or run.min_avail_mib < MIN_FREE_RAM_MIB):
+            problems.append("could not verify enough free RAM for the expert cache")
+        if spec.long_tokens:
+            out["measured"]["pp_long_tok_s"] = run.pp_long_tok_s
+            if not run.pp_long_tok_s or run.pp_long_tok_s < 0.95 * stored["pp_long_tok_s"]:
+                problems.append("could not confirm long-prompt speed for the expert cache")
         if sd and run.decode_tok_s and run.decode_tok_s < 0.95 * sd:
             problems.append(f"answers are {100 * (1 - run.decode_tok_s / sd):.0f}% slower than when it was saved")
         if sp and run.pp_tok_s and run.pp_tok_s < 0.95 * sp:
