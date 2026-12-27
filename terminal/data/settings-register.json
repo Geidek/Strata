@@ -61334,6 +61334,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PASCAL_DOWN512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7693,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:43"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Use a fixed width for Qwen4 Q5_K and Q6_K expert down projections on sm_61.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PASCAL_DP4A",
    "backends": [
     "cuda-hip"
@@ -61376,6 +61406,66 @@
    "status": "default",
    "owner": "cuda",
    "note": "Default-on on Pascal sm_60/sm_61 via nv_defaults: cleanroom 4x DP4A decode path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PASCAL_GU128",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7693,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:33"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Use 128 threads for Qwen4 Q4_K and Q5_K expert gate and up projections on sm_61.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PASCAL_VERIFY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 752,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:45"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Combine the CPU row wait with the copy and the GPU hits with the sum for short Pascal verify windows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -95160,6 +95250,36 @@
    "status": "opt-in",
    "owner": "sycl",
    "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPLIT_BOUNCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20840,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:26"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Stage pageable Qwen4 expert uploads in available split exchange buffers.",
    "retire_after": "",
    "retired_in": ""
   },

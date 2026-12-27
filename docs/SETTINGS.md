@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (812)
+## Switches you can turn on (816)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -511,6 +511,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PARK_VRAM_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PARTIAL_PIN` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
 | `STRATA_PARTIAL_PIN_GIB` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
+| `STRATA_PASCAL_DOWN512` | number | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md) |
+| `STRATA_PASCAL_GU128` | number | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md) |
+| `STRATA_PASCAL_VERIFY` | number | NVIDIA | [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_PATTN_SM60` | number | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_PA_I8_UNION` | number | NVIDIA and AMD | - |
 | `STRATA_PA_V2T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -770,6 +773,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SPEC_PROB_GATE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SPEC_WATCH` | number | NVIDIA and AMD | [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_SPIN_MAX` | number | Intel Arc | - |
+| `STRATA_SPLIT_BOUNCE` | number | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_SPLIT_COMMIT_ASYNC` | on / off | NVIDIA and AMD | - |
 | `STRATA_SPLIT_DFLASH2` | number | NVIDIA and AMD | - |
 | `STRATA_SPLIT_HEADROOM` | number | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md) |

@@ -91,6 +91,20 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
                         "placement" if kernel_args else "exact", kernel_args, env={"STRATA_PASCAL_GU128": "1"},
                         classes=("A", "B", "C"), backends=("cuda",)))
 
+        # Compare with GU128 at the same cut. A short-window trial requires
+        # active speculation and cannot displace an explicit dispatch choice.
+        if mode == "thorough" and "pascal_verify" in ctx.capabilities:
+            def trial(key, label, switch):
+                arms.append(Arm("qwen_pascal_" + key, label, "placement" if kernel_args else "exact",
+                                kernel_args, env={"STRATA_PASCAL_GU128": "1", switch: "1"},
+                                classes=("A", "B", "C"), backends=("cuda",)))
+
+            if "STRATA_PASCAL_DOWN512" not in fixed:
+                trial("down512", "Specialize Q5_K and Q6_K down projections for 512 values", "STRATA_PASCAL_DOWN512")
+            if (facts.get("qwen_spec") in (1, 2, 3) and not
+                    {"STRATA_PASCAL_VERIFY", "STRATA_FUSE_WAIT", "STRATA_FUSE_HITS", "STRATA_ZERO_COPY_COMBINE"} & fixed):
+                trial("verify", "Fuse the CPU row wait and GPU hit addition in short verify windows", "STRATA_PASCAL_VERIFY")
+
     # The engine checks for presence of STRATA_COMMIT_SYNC, including an explicit "0".
     if facts.get("split_commit_supported") and not {SPLIT_COMMIT_ASYNC, "STRATA_COMMIT_SYNC"} & fixed:
         arms.append(Arm("qwen_split_commit_async", "Overlap decode commits across both GPUs", "exact",

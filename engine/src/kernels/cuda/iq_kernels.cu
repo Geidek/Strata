@@ -7328,7 +7328,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
             const int words = cn * hb * 9;
-            if constexpr (NV16_SUB8 && kStageSplit) {   // (NVFP4's NV16_SUB8 keeps its word copy)
+            if constexpr ((NV16_SUB8 && kStageSplit) || (FIXED_IQ && (TD == 13 || TD == 14))) {
                 // 16-byte copies where both ends allow them (sh_raw is declared 16-byte aligned; the source is checked)
                 if ((words & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) sh_raw & 15u) == 0) {
                     const int4* src4 = (const int4*) src;
@@ -7685,14 +7685,22 @@ bool gu_nt512() {
 }
 
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-// Four warps cover a tile in eight row-pair passes. Only the Qwen4 K-quant
-// gate/up changes. The down projection and explicit NT512 policy stay independent.
-static bool pascal_gu128(const NativeExpertLayout& L) {
+// Keep the gate/up launch and the fixed-width down projection independent.
+// Each specialization caches support and logs first use separately per GPU.
+template<bool Down = false>
+static bool pascal_qwen_tile(const NativeExpertLayout& L) {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_PASCAL_GU128");
+        const char* v = std::getenv(Down ? "STRATA_PASCAL_DOWN512" : "STRATA_PASCAL_GU128");
         return v && std::atoi(v) == 1 && !std::getenv("STRATA_GU_NT512");
     }();
-    if (!enabled || L.n_embd != 2048 || L.n_ff != 512 || (L.gu_type != 12 && L.gu_type != 13)) return false;
+    if (!enabled || L.n_embd != 2048 || L.n_ff != 512) return false;
+    if constexpr (Down) {
+        if (L.d_type != 13
+#ifdef STRATA_Q6K_EXPERTS
+            && L.d_type != 14
+#endif
+        ) return false;
+    } else if (L.gu_type != 12 && L.gu_type != 13) return false;
     static strata::core::PerDeviceFlag<> supported;
     int dev = 0;
     return cudaGetDevice(&dev) == cudaSuccess && supported.get(dev, [](int d) {
@@ -7703,7 +7711,10 @@ static bool pascal_gu128(const NativeExpertLayout& L) {
             return false;
         }
         if (major != 6 || minor != 1) return false;
-        std::fprintf(stderr, "strata: Pascal DP4A gate/up with 128 threads on CUDA%d\n", d);
+        if constexpr (Down)
+            std::fprintf(stderr, "strata: Pascal DP4A fixed 512 down on CUDA%d\n", d);
+        else
+            std::fprintf(stderr, "strata: Pascal DP4A gate/up with 128 threads on CUDA%d\n", d);
         return true;
     });
 }
@@ -9779,7 +9790,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else
 #endif
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-        if (pascal_gu128(L)) {
+        if (pascal_qwen_tile(L)) {
             if (L.gu_type == 12)
                 launch_pdl(native_gu_fused_kernel<12, 128>, gl, dim3(128), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
             else
@@ -10135,6 +10146,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_DOWN_LDS_PDL_256_COLD_H
 #undef STRATA_DOWN_LDS_PDL_256_COLD
 #undef STRATA_DOWN_LDS_PDL_512_COLD
+        } else
+#endif
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        // At FF=512 each Q5_K / Q6_K row is exactly two weight blocks. Fold
+        // dynamic strides and loop bounds but keep the same warp reductions.
+        if (pascal_qwen_tile<true>(L)) {
+            if (L.d_type == 13)
+                launch_pdl(native_down_lds_kernel<13, 256, false, false, false, LDS_NT, false, 99999, true>,
+                           gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+#ifdef STRATA_Q6K_EXPERTS
+            else
+                launch_pdl(native_down_lds_kernel<14, 256, false, false, false, LDS_NT, false, 99999, true>,
+                           gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+#endif
         } else
 #endif
         if (gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13

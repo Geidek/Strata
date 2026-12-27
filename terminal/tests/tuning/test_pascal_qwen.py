@@ -325,6 +325,37 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
                          replace(ctx, backend="hip"), replace(ctx, goal="room")):
             self.assertFalse(kernels(excluded))
 
+    def test_pascal_short_window_and_fixed_width_trials(self):
+        from strata_control import autotune, presets
+
+        base = self._xl_split_ctx()
+        ctx = replace(base, capabilities=frozenset({"pascal_gu128", "pascal_verify"}),
+                      facts={**base.facts, "qwen_spec": 3})
+
+        def trials(c, mode="thorough"):
+            return {p.arm.id: p for p in tune_knobs.plan_arms(c, mode=mode)[0]
+                    if p.arm.id in ("qwen_pascal_down512", "qwen_pascal_verify")}
+
+        self.assertFalse(trials(ctx, "quick"))
+        self.assertFalse(trials(replace(ctx, capabilities=frozenset({"pascal_gu128"}))))
+        self.assertFalse(trials(replace(ctx, fixed_env={"STRATA_GU_NT512": "0"})))
+        for key in ("STRATA_PASCAL_DOWN512", "STRATA_PASCAL_VERIFY"):
+            trial = trials(ctx)["qwen_" + key[7:].lower()]
+            self.assertEqual(trial.env, {"STRATA_PASCAL_GU128": "1", key: "1"})
+            self.assertEqual(trial.args, {"--layer-split": 16})
+            self.assertEqual(trial.arm.answer, "placement")
+            self.assertIn(key, autotune._FIRST_USE_MARKERS)
+            self.assertNotEqual(presets.memory_policy({}), presets.memory_policy({"env": {key: "0"}}))
+            self.assertFalse(any(key in t.env for t in trials(replace(ctx, fixed_env={key: "0"})).values()))
+        for key in ("STRATA_FUSE_WAIT", "STRATA_FUSE_HITS", "STRATA_ZERO_COPY_COMBINE"):
+            with mock.patch.dict(tune_pascal.os.environ, {key: "0"}):
+                self.assertEqual(set(trials(ctx)), {"qwen_pascal_down512"})
+        for spec in (0, 4, None):
+            self.assertNotIn("qwen_pascal_verify", trials(replace(ctx, facts={**ctx.facts, "qwen_spec": spec})))
+        for trial in trials(replace(ctx, allow_placement=False)).values():
+            self.assertEqual(trial.args, {})
+            self.assertEqual(trial.arm.answer, "exact")
+
     def test_pascal_dp4a_preset_respects_a_later_manual_kernel_choice(self):
         from strata_control import autotune, presets
 

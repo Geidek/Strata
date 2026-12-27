@@ -366,6 +366,8 @@ def auto(a: argparse.Namespace) -> int:
             ctx.capabilities |= {"ncx_router"}
             if tune_ncx.has_switches(exe, tune_ncx.ITEMS, tune_ncx.READERS, tune_ncx.PROMO, tune_ncx.CAP):
                 ctx.capabilities |= {"ncx_staging"}
+                if opts.mode == "thorough" and tune_ncx.has_switches(exe, tune_ncx.EARLY, tune_ncx.PACKET, tune_ncx.HISTORY):
+                    ctx.capabilities |= {"ncx_peer_trials"}
         if tune_ncx.has_switches(exe, tune_ncx.CPU_FIRST):
             ctx.capabilities |= {"ncx_cpu_first"}
         opts.per_request = False
@@ -375,6 +377,8 @@ def auto(a: argparse.Namespace) -> int:
         ctx.capabilities = frozenset({"split_commit"})
         if tune_ncx.has_switches(exe, "STRATA_PASCAL_GU128"):
             ctx.capabilities |= {"pascal_gu128"}
+            if opts.mode == "thorough" and tune_ncx.has_switches(exe, "STRATA_PASCAL_DOWN512", "STRATA_PASCAL_VERIFY"):
+                ctx.capabilities |= {"pascal_verify"}
         if opts.mode == "thorough" and tune_ncx.has_switches(exe, "STRATA_SPLIT_BOUNCE"):
             ctx.capabilities |= {"split_bounce"}
     hw = _hw_hash(identity)

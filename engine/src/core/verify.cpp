@@ -742,6 +742,32 @@ bool fuse_hits_on() {
 #endif
 }
 
+// For short Pascal verify windows, let the CPU-row copy wait itself and
+// let the combine read GPU hits directly. Keep explicit dispatch policies.
+bool pascal_verify_fusion() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_PASCAL_VERIFY");
+        return v && std::atoi(v) == 1 && !std::getenv("STRATA_FUSE_WAIT") &&
+               !std::getenv("STRATA_ZERO_COPY_COMBINE") && !std::getenv("STRATA_FUSE_HITS");
+    }();
+    if (!enabled) return false;
+    static strata::core::PerDeviceFlag<> supported;
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && supported.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major == 6 && minor == 1;
+    });
+#endif
+}
+
 bool zero_copy_combine_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ZERO_COPY_COMBINE");
@@ -2438,6 +2464,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool wide_lfuse = strata::core::wide_lfuse_16_enabled();
 #endif
     const int lfuse_max_n = strata::core::wide_lfuse_16_max_n(strata::kernels::kVerifyMaxT, wide_lfuse);
+    const bool pascal_verify = !prof_on_ && !remote_opt_ && m_bal_ == nullptr && pascal_verify_fusion();
     const int sh_w64_min_t =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
         wide_lfuse ? strata::kernels::shared_expert_w64_tc_min_tok() : 0;
@@ -5250,12 +5277,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
+            const bool short_fusion = pascal_verify && combine_hits_ok && n <= 4 && n <= lfuse_max_n &&
+                                      native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            const bool fuse_rows = short_fusion || (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr);
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            hits_in_combine = zc_here ||
+            hits_in_combine = short_fusion || zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
@@ -5382,13 +5411,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
+            const bool short_fusion = pascal_verify && combine_hits_ok && n <= 4 && n <= lfuse_max_n && (!use_skip || peer_autonomous_) &&
+                                      native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            const bool fuse_rows = short_fusion || (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr);
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
                                  !(use_skip && !peer_autonomous_) && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            hits_in_combine = zc_here ||
+            hits_in_combine = short_fusion || zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
             if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
@@ -5463,6 +5494,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
         if (hits_in_combine) {
+            if (pascal_verify && n <= 4) {
+                static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+                if (!noted.test_and_set(std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata: Pascal verify fused row wait and hit combine\n");
+            }
             if (wide_lfuse && n > 8) {
                 strata::core::wide_lfuse_16_log_once(strata::kernels::kVerifyMaxT, true, sh_w64_min_t, true);
                 strata::dispatch::Stats::get().note("wide_lfuse_16_hits");

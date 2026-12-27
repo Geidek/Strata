@@ -194,6 +194,13 @@ Three optional experiments extend the staged Pascal pool in the Windows CUDA for
   queuing the mixer, before queuing the shared expert. Each layer still
   combines all selected experts in the original order.
 
+Thorough can compare the packet and earlier CPU submission separately
+when the staged scheduler is available. To also compare learned placement,
+record a normal session first, unset `NCX_PEER_HISTORY`, and allow small
+answer differences for tuning. Tuning leaves the counters alone and only
+scores learned placement if the engine confirms a matching profile.
+Quick does not spend extra starts on these trials.
+
 On a 12-thread PC with six AVX2 workers and a host-staged pool on two Pascal
 cards, Thorough can also measure eight workers alongside the same CPU wakeup
 and GPU overlap settings. It checks the engine log for both worker counts and

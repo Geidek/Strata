@@ -24,9 +24,26 @@ ITEMS = "NCX_CPU_ITEMS"
 READERS = "NCX_PP_READERS"
 CAP = "NCX_CPU_MAX_PAGEABLE"
 PROMO = "NCX_PROMO_BUDGET"
+PACKET = "NCX_PEER_PACKET"
+EARLY = "NCX_PEER_EARLY"
+HISTORY = "NCX_PEER_HISTORY"
+PEER_TRIALS = (PACKET, EARLY, HISTORY)
 # Only these single-setting trials can extend the complete router schedule.
-STAGED = ({ITEMS: "2"}, {READERS: "6"},
+STAGED = ({ITEMS: "2"}, {READERS: "6"}, *({k: "1"} for k in PEER_TRIALS),
           {PIN: "4"}, {PIN: "2"}, {PIN: "1"}, {CAP: "2"}, {PROMO: "1"})
+
+
+def _recorded_routes(fixed):
+    # This is only a cheap preflight. The engine validates the model key,
+    # complete per-layer counts and pack profile before announcing use.
+    root = fixed.get("NCX_RAM_HISTORY_DIR", os.environ.get("LOCALAPPDATA"))
+    if not root or not Path(root).is_absolute():
+        return False
+    try:
+        folder = Path(root) / "Strata" / "expert-history"
+        return any(f.stat().st_size == 28 * 512 * 2 for f in folder.glob("routes-v1-*.bin"))
+    except OSError:
+        return False
 
 
 def _staged_trials(ctx, mode, fixed, router, add):
@@ -40,6 +57,11 @@ def _staged_trials(ctx, mode, fixed, router, add):
         if ITEMS not in fixed:
             add("rows", "Use larger CPU row blocks for expert misses", {**router, ITEMS: "2"})
         if mode == "thorough":
+            if "ncx_peer_trials" in ctx.capabilities and not any(k in fixed for k in (*PEER_TRIALS, CPU_FIRST)):
+                add("packet", "Transfer the latent vector and router IDs together", {**router, PACKET: "1"})
+                add("early", "Submit CPU misses before the shared expert", {**router, EARLY: "1"})
+                if ctx.allow_placement and _recorded_routes(fixed):
+                    add("history", "Place experts using recorded routing frequencies", {**router, HISTORY: "1"}, "placement")
             if READERS not in fixed and "NCX_PP_READAHEAD" not in fixed:
                 add("readers", "Preload experts with six readers", {**router, READERS: "6"})
             if (ctx.facts.get("ncx_pageable_vision") and PIN not in fixed
@@ -57,12 +79,12 @@ def _staged_trials(ctx, mode, fixed, router, add):
 
 
 def staged_trial(env):
-    return ROUTER in env and any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO))
+    return ROUTER in env and any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO, *PEER_TRIALS))
 
 
 def staged_policy_matches(facts, env):
     """A failed lock or an ignored setting must never win under the requested name."""
-    if not any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO)):
+    if not any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO, *PEER_TRIALS)):
         return True
     if not all(facts.get(k) for k in ("ncx_pascal", "ncx_staged_pool", "ncx_cpu", "ncx_async_promo")):
         return False
