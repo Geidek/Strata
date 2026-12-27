@@ -156,6 +156,20 @@ context, Vision and drafting choices. It respects explicit scheduling overrides.
 Quick measures short prompts even when the configured context is large. Its results
 do not predict throughput with a full context.
 
+On two Pascal GPUs, the tuner checks the minimum available RAM after loading CPU
+Vision and a host-staged pool with pageable experts. If the baseline leaves less
+than 1 GiB above the free-RAM floor, supported engines try the scheduling options
+with `NCX_RAM_KEEP_GIB=7`, or 8 if the baseline already fell below the floor.
+This reduces the space available for pageable experts at startup. The setting is
+saved only with a measured winner that meets the free-RAM requirement. Explicit
+RAM budgets and overrides take precedence.
+
+If reference speeds fluctuate, Quick can still identify a clear scheduling gain.
+The slowest of at least two stable candidate runs must beat the fastest reference,
+including the final check, by at least 5%, twice the candidate spread, or the
+requested margin, whichever is largest. The candidate spread must be at most 4%.
+The prompt and drift checks still apply.
+
 ## Verification & Quality Gates
 
 - **Unit tests (`nc_unit_test`)**: **33/33 suites PASS** across MXFP4, GDP Householder-3 + exact FP32 WY chunked prefill (`cos=1.0000000`), tiled `cp.async` + BF16 `mma.sync` MQA prefill (`cos=1.0000000`), DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, BF16/F16 prefill parity, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), `T<=6` fused Q8_1 epilogues (7 kernels, `0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), AVX2 `f32->bf16` Peer staging (`bad=0`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.81x` on RTX 3090), DSA Indexer WMMA TC (`2.95x`), Dense BF16 prefill cache, DSA KV quant parity, MTP speculative sampling, Tekken v15 normalization, HTTP UTF-8 JSON sanitization, and `mmproj` guard.

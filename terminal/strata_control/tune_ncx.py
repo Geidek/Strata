@@ -8,6 +8,8 @@ import sys
 
 WAIT = "NCX_CPU_ATOMIC_WAIT"
 OVERLAP = "NCX_PEER_OVERLAP"
+RAM_KEEP = "NCX_RAM_KEEP_GIB"
+RAM_OVERRIDES = (RAM_KEEP, "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB", "STRATA_RAM_KEEP_GIB")
 
 
 def has_switches(exe, *names: str) -> bool:
@@ -28,7 +30,9 @@ def scheduler_only(settings: dict) -> bool:
     env = settings.get("env") or {}
     return (not settings.get("args") and not settings.get("per_request")
             and isinstance(env, dict)
-            and all(k in (WAIT, OVERLAP, "NCX_PP_X16") and v in ("0", "1") for k, v in env.items()))
+            and (RAM_KEEP not in env or (env[RAM_KEEP] in ("7", "8") and (WAIT in env or OVERLAP in env)))
+            and all(k in (WAIT, OVERLAP, "NCX_PP_X16") and v in ("0", "1")
+                    for k, v in env.items() if k != RAM_KEEP))
 
 
 def arms(ctx, mode):
@@ -47,7 +51,21 @@ def arms(ctx, mode):
                and (not ctx.facts or ctx.facts.get("ncx_staged_pool")))
     candidates = []
 
+    # Give the scheduled runs a safety margin when CPU Vision and a pageable
+    # peer pool left less than 1 GiB above the measured free-RAM floor. NCX
+    # subtracts this reserve from current availability each time it starts.
+    spare = ctx.facts.get("ncx_free_margin_mib")
+    keep = None
+    if (ctx.gpu_count == 2 and "ncx_ram_keep" in ctx.capabilities and spare is not None and spare < 1024
+            and all(ctx.facts.get(k) for k in ("ncx_pascal", "ncx_staged_pool", "ncx_pageable_vision"))
+            and not any(k in fixed for k in RAM_OVERRIDES)
+            and not any(a.partition("=")[0] == "--ram-gib" for a in ctx.base_args)):
+        keep = "7" if spare >= 0 else "8"
+
     def add(key, label, env):
+        if keep and (WAIT in env or OVERLAP in env):
+            env = {**env, RAM_KEEP: keep}
+            label += f" (reserve {keep} GiB before loading pageable experts)"
         candidates.append(Arm("ncx_" + key, label, "exact", env=env, families=("nemochonk",),
                               backends=("cuda",), classes=("A", "B", "C")))
 

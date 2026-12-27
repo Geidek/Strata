@@ -132,6 +132,63 @@ class NanoTuning(TestCase):
                 self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
                 self.assertFalse(any(arm["won"] for arm in result.arms))
 
+    def _pageable_vision_ctx(self, free_margin_mib=417):
+        ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(), system={"gpus": []})
+        pool = "GPU1 6.12 GiB + GPU0 POOL 3.86 GiB + pinned RAM 0.00 GiB + pageable RAM 13.09 GiB"
+        log = LOG.replace("GPU1 6.12 GiB + GPU0 POOL 3.86 GiB", pool)
+        log += "\n[ncx] vision encoder on CPU: VRAM 0.00 GiB, RAM 1.75 GiB"
+        ctx.facts = parse_facts(log)
+        ctx.facts["ncx_free_margin_mib"] = free_margin_mib
+        ctx.capabilities = frozenset({"ncx", "ncx_ram_keep"})
+        return ctx
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_pageable_vision_adds_ram_keep_only_when_headroom_is_short(self):
+        keep = "NCX_RAM_KEEP_GIB"
+        ctx = self._pageable_vision_ctx()
+        self.assertTrue(ctx.facts["ncx_pageable_vision"])
+        self.assertEqual([a.env for a in tune_ncx.arms(ctx, "quick")], [
+            {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", keep: "7"},
+            {tune_ncx.WAIT: "1", keep: "7"},
+        ])
+
+        spare = self._pageable_vision_ctx(1024)
+        self.assertNotIn(keep, {k for a in tune_ncx.arms(spare, "quick") for k in a.env})
+        short = self._pageable_vision_ctx(-270)
+        self.assertEqual([a.env.get(keep) for a in tune_ncx.arms(short, "quick")], ["8", "8"])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_ram_keep_arm_requires_unclaimed_evidence_and_valid_saved_values(self):
+        keep = "NCX_RAM_KEEP_GIB"
+
+        def has_keep(ctx):
+            return any(keep in arm.env for arm in tune_ncx.arms(ctx, "quick"))
+
+        for key in ("STRATA_RAM_KEEP_GIB", "NCX_PAGEABLE_RAM_GIB", keep, "NCX_RAM_TOTAL_GIB"):
+            with self.subTest(explicit=key), mock.patch.dict(os.environ, {key: "8"}, clear=True):
+                self.assertFalse(has_keep(self._pageable_vision_ctx()))
+
+        explicit_ram = self._pageable_vision_ctx()
+        explicit_ram.base_args += ["--ram-gib", "12"]
+        self.assertFalse(has_keep(explicit_ram))
+        no_capability = self._pageable_vision_ctx()
+        no_capability.capabilities = frozenset({"ncx"})
+        self.assertFalse(has_keep(no_capability))
+        incomplete = self._pageable_vision_ctx()
+        incomplete.facts.pop("ncx_pageable_vision", None)
+        self.assertFalse(has_keep(incomplete))
+        incomplete_margin = self._pageable_vision_ctx()
+        incomplete_margin.facts.pop("ncx_free_margin_mib", None)
+        self.assertFalse(has_keep(incomplete_margin))
+
+        scheduled = {"env": {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", keep: "7"}}
+        self.assertTrue(tune_ncx.scheduler_only(scheduled))
+        self.assertTrue(tune_ncx.scheduler_only({"env": {tune_ncx.WAIT: "1", keep: "8"}}))
+        self.assertFalse(tune_ncx.scheduler_only({"env": {keep: "7"}}))
+        for value in ("6", "9", "07", "7.0"):
+            with self.subTest(reserve=value):
+                self.assertFalse(tune_ncx.scheduler_only({"env": {tune_ncx.WAIT: "1", keep: value}}))
+
 
 class NanoServe(TestCase):
     def setUp(self):
@@ -174,6 +231,16 @@ class NanoServe(TestCase):
             for cfg in ({**self.cfg, "backend": "hip"}, {**self.cfg, "args": ["--model", "custom.gguf"]}):
                 self.assertIs(self.server._startup_tuning(cfg), cfg)
             apply.assert_not_called()
+
+    def test_measured_vision_headroom_respects_later_ram_overrides(self):
+        env = {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", tune_ncx.RAM_KEEP: "8"}
+        self.save(env=env)
+        self.assertEqual(self.server._startup_tuning(self.cfg)["env"], env)
+        for key in tune_ncx.RAM_OVERRIDES:
+            changed = {**self.cfg, "env": {key: "10"}}
+            now = {**self.identity, "memory_policy": presets.memory_policy(changed)}
+            with self.subTest(key=key), mock.patch.object(presets, "current_identity", return_value=now):
+                self.assertIs(self.server._startup_tuning(changed), changed)
 
     def test_reject_foreign_settings_and_changed_placement(self):
         for settings in ({"args": {"--spec": 3}}, {"env": {"OTHER": "1"}},

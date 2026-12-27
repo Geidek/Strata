@@ -358,6 +358,8 @@ def auto(a: argparse.Namespace) -> int:
                                       family="nemochonk" if ncx else None)
     if ncx:
         ctx.capabilities = frozenset({"ncx"})
+        if tune_ncx.has_switches(exe, tune_ncx.RAM_KEEP):
+            ctx.capabilities |= {"ncx_ram_keep"}
         opts.per_request = False
     elif (backend == "cuda" and ctx.gpu_count == 2 and concurrency == 1
           and str(cfg.get("parallel") or 1) == "1" and "--ple-gguf" in ctx.base_args
