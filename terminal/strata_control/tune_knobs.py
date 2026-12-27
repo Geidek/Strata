@@ -257,12 +257,18 @@ def cache_arms(ctx: Context, mode: str) -> list[Arm]:
                 label += f" ({env[HEADROOM]} GiB reserve)" if f else " (reserve chosen after warm-up)"
             arms.append(Arm(f"cache_{name}_{scope}", label, "exact", env=env, classes=("A", "B", "C"), backends=("cuda",)))
 
+    # Test the observed split at the original RAM budget. Changing pinning or
+    # headroom here would invalidate the estimate from the baseline's log.
+    fit = f.get("split_fit_percent") if split and f.get("expert_spill") else None
+    try_fit = isinstance(fit, int) and 0 <= fit < 80
     if split:
         add("balanced", "Balance prompt copies and expert RAM (80% priority)", {**head, **pageable, LEND: "80"})
+    if try_fit:
+        add("fit", f"Leave room for experts outside VRAM ({fit}% prompt priority)", {LEND: str(fit)})
     if pageable:
         add("pageable", "Use pageable expert RAM", {**head, **pageable})
     add("reserve", "Adjust the expert RAM reserve", head)
-    if split:
+    if split and not try_fit:
         add("half", "Reserve half the borrowed slots before filling expert RAM", {LEND: "50"})
     if mode == "thorough":
         add("pin", "Use pageable expert RAM at the original reserve", pageable)

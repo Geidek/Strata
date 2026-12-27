@@ -229,6 +229,25 @@ class ExpertCacheTest(unittest.TestCase):
         ctx.facts = dict(self.facts)
         return ctx
 
+    def test_split_budget_replaces_half_without_an_extra_restart(self):
+        from strata_control.tune_session import parse_facts
+        ctx = self.context()
+        original = tune_knobs.cache_arms(ctx, "quick")
+        log = ("FileExpertSource: RAM budget 11.16 GiB: 4064 of the 10.58 GiB of experts the GPU cache does "
+               "not hold, by profile rank; the rest are read from the files\n"
+               "FileExpertSource: the split stages lend 1627 slots to the prompt path: "
+               "1627 keep their experts in RAM too (3.04 GiB)\n")
+        ctx.facts.update(parse_facts("resident RAM mode on\n" + log))
+        arms = tune_knobs.cache_arms(ctx, "quick")
+        self.assertEqual(len(arms), len(original))
+        self.assertEqual(arms[0].env, self.balanced)
+        self.assertEqual(arms[1].env, {tune_knobs.LEND: "18"})
+        self.assertNotIn("50", [a.env.get(tune_knobs.LEND) for a in arms])
+        self.assertNotIn("split_fit_percent", parse_facts(log.replace("1627 keep", "312 keep")))
+        self.assertNotIn("split_fit_percent", parse_facts(log.replace("3.04 GiB", "0.00 GiB")))
+        with mock.patch.dict("os.environ", {tune_knobs.LEND: "70"}):
+            self.assertFalse(any(tune_knobs.LEND in a.env for a in tune_knobs.cache_arms(ctx, "quick")))
+
     def test_only_applicable_policies_and_no_manual_overrides(self):
         ctx = self.context()
         planned, _ = tune_knobs.plan_arms(ctx)

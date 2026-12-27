@@ -142,16 +142,33 @@ def parse_facts(text: str) -> dict[str, Any]:
         text,
         re.I,
     )
-    if not lend:
-        lend = re.findall(
-            r"FileExpertSource: the split stages lend (\d+) slots to the prompt path: "
-            r"(\d+) keep their experts in RAM too",
-            text,
-            re.I,
-        )
+    split = list(re.finditer(
+        r"FileExpertSource: the split stages lend (\d+) slots to the prompt path: "
+        r"(\d+) keep their experts in RAM too(?: \((\d+\.\d{2}) GiB\))?",
+        text,
+        re.I,
+    ))
+    if not lend and split:
+        lend = [split[-1].groups()[:2]]
     if lend:
         facts["lend_slots"], facts["lend_backed"] = map(int, lend[-1])
         facts["split_lend"] = "the split stages lend " in low or "strata serve: layer split: layers " in low
+
+    if split:
+        budget = list(re.finditer(
+            r"FileExpertSource: RAM budget (\d+\.\d{2}) GiB: (\d+) of the (\d+\.\d{2}) GiB of experts "
+            r"the GPU cache does not hold, by profile rank; the rest are read from the files",
+            text,
+            re.I,
+        ))
+        offered, backed, copied = split[-1].groups()
+        if (budget and budget[-1].start() < split[-1].start() and copied
+                and 0 < int(offered) == int(backed) <= facts["lend_backed"] == facts["lend_slots"]):
+            total, held, experts = budget[-1].groups()
+            # The engine prints hundredths of a GiB. Keep the floor exact and leave room for rounding.
+            total, experts, copies = (int(value.replace(".", "")) for value in (total, experts, copied))
+            if min(total, int(held), experts, copies) > 0:
+                facts["split_fit_percent"] = min(100, 100 * max(0, total - experts - 2) // copies)
 
     # Look for unbacked prompt slots or a spill to the file tier.
     file_spill = bool(re.search(
