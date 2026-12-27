@@ -658,6 +658,12 @@ class PicturesParallelTuning(Base):
             app.show(TuningScreen())
             await pilot.pause(0.2)
             self.assertIn("[ ] Thorough only", text_of(app))
+            self.assertIn("[Output]", text_of(app))
+            for choice in ("Input", "Balanced", "Output"):
+                await press(pilot, "p")
+                self.assertIn(f"[{choice}]", text_of(app))
+                self.assertEqual(ctx.settings.tune_priority, choice.lower())
+                self.assertFalse(ctx.settings.allow_tuning_changes)
             await press(pilot, "a")
             self.assertIn("[x] Thorough only", text_of(app))
             self.assertTrue(ctx.settings.allow_tuning_changes)

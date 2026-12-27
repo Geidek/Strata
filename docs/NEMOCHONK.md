@@ -156,6 +156,18 @@ context, Vision and drafting choices. It respects explicit scheduling overrides.
 Quick measures short prompts even when the configured context is large. Its results
 do not predict throughput with a full context.
 
+In Thorough, press A to allow placement changes. With two Pascal cards,
+a compatible host-staged pool and the 1024-token default, the tuner can compare
+1536, 2048 and 4096 tokens per prefill block (`NCX_TMAX`). It measures a fresh
+4K prompt alongside short requests. Larger blocks use workspace on both GPUs,
+leaving fewer experts resident. Press P to choose a tuning priority. Output ranks generation speed,
+Input ranks prompt throughput and Balanced uses the geometric mean of both.
+The latter two can accept slower generation. For example, use
+`--tune thorough --tune-allow-small --tune-priority input --retune` with
+a saved launch preset. The tuner skips a
+clamped block or a run that automatically reduced KV precision. Explicit
+`--tmax` and `NCX_TMAX` values take precedence. Replies can differ.
+
 With a host-staged peer pool on Pascal, Quick and Thorough can also try
 `NCX_PEER_CPU_FIRST=1` with the CPU wakeup and GPU overlap switches. During
 single-token decode this starts CPU misses before uploading the resident

@@ -233,6 +233,8 @@ def tune_words(result: dict | None, code: int | None = None) -> tuple[str, str]:
         return "failed", "The tuner did not finish, so the standard settings run. Nothing was changed."
     out = result.get("outcome")
     if out == "improved":
+        if result.get("priority") in ("input", "balanced"):
+            return "faster", f"Prompt speed {result['gain_pp_pct']:+.1f}%, output speed {result['gain_decode_pct']:+.1f}%"
         gain = result.get("gain_pct")
         return "faster", (f"Done: answers are about {gain:.0f}% faster with the tuned settings." if isinstance(gain, (int, float))
                           else "Done: the tuned settings are faster.")
@@ -3522,6 +3524,8 @@ class Runner:
             pass
         argv = self._cli("tune", "auto", self.profile, "--mode", mode, "--output", "json", "--status-file", str(status_file),
                          "--name", (s.name or self.name))
+        if s.tune_priority != "output":
+            argv.extend(["--use", s.tune_priority])
         if s.allow_tuning_changes:
             argv.append("--allow-small-differences")
         self.stop_own_server_for_tuning()
