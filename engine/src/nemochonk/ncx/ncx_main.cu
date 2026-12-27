@@ -839,6 +839,8 @@ struct Engine {
     bool peer_staged = false, peer_pool = false;
     const bool peer_overlap = std::getenv("NCX_PEER_OVERLAP") && std::strcmp(std::getenv("NCX_PEER_OVERLAP"), "1") == 0;
     const bool ht_on = std::getenv("NCX_HT") != nullptr;
+    const bool peer_cpu_first = std::getenv("NCX_PEER_CPU_FIRST") && std::strcmp(std::getenv("NCX_PEER_CPU_FIRST"), "1") == 0;
+    bool logged_cpu_first = false;
     double peer_router_s = 0, peer_cpu_s = 0;
     int peer_layers = 0, peer_cpu_joins = 0;
     std::vector<uint8_t> peer_own1;
@@ -4585,7 +4587,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool staged_decode) {
 #if !defined(STRATA_USE_HIP)
     if (pf_pipe) { pf_issue(); pf_issue(); }
 #endif
-    // resident experts first: no copies
+    // A staged peer row is already on the host. Submit its CPU misses before
+    // building and uploading the resident descriptor list. Both consumers
+    // use disjoint pairs, and the join still precedes the peer combine.
+    const bool cpu_first = staged_decode && peer_cpu_first && arch.cls == ncx::ArchClass::PASCAL &&
+                           !cpu_list.empty() && !resident.empty();
     if (!resident.empty()) {
         for (int e : resident) {
             const int g = base_g + e;
@@ -4596,7 +4602,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool staged_decode) {
         }
         if (pp.early) {}  // already running (early launch)
         else if (phase == 3 && pool_fuse && decode_like) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
-        else run_group(resident);
+        else if (!cpu_first) run_group(resident);
     }
 #if defined(STRATA_USE_HIP)
     if (pf_pipe) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
@@ -4643,6 +4649,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase, bool staged_decode) {
             ++tier.misses;
         }
         cpool->submit(cjobs.data(), (int)cjobs.size());
+        if (cpu_first) {
+            run_group(resident);
+            if (!logged_cpu_first) {
+                std::fprintf(stderr, "[ncx] CPU misses submitted before resident peer-pool uploads\n");
+                logged_cpu_first = true;
+            }
+        }
     }
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;

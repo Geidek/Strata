@@ -22,6 +22,13 @@ a four-token draft window when the engine reports three. A manual draft depth
 takes precedence. Each combination must fit the time budget and report the
 requested settings at startup before its speed counts.
 
+When experts are held in pageable RAM, Thorough can also pair the estimated
+split with `STRATA_SPLIT_BOUNCE=1`. On Windows CUDA the engine uses free pinned
+exchange buffers to prepare uploads while the cards return evicted experts.
+It leaves occupied buffers alone and falls back to the original upload when
+there is no spare buffer. The tuner only scores this trial if the engine
+actually staged an upload. This setting is off by default.
+
 ## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
 Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.
