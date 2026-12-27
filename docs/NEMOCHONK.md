@@ -177,6 +177,23 @@ two partial sums in registers. The floating-point activation format and the
 order of multiplication and accumulation stay the same. This runs as part of
 the existing AVX2 path, including the Compact pack.
 
+Three optional experiments extend the staged Pascal pool in the Windows CUDA fork.
+
+- `NCX_PEER_HISTORY=record` counts single-row selections on the CPU and both
+  GPUs. The model-specific file under `%LOCALAPPDATA%/Strata/expert-history`
+  contains only aggregate counters. With `NCX_PEER_HISTORY=1`, a subsequent
+  start uses at least 64 steps per layer and blends the counts with the pack
+  prior to place experts on the helper and seed the main pool. It keeps
+  learning outside tuning. File-backed and GPU experts can follow different
+  arithmetic paths, so replies may change. Leave unset to use the pack prior.
+  This file is separate from the optional `NCX_RAM_HISTORY` CPU miss counts.
+- With the overlap and router switches, `NCX_PEER_PACKET=1` sends the
+  single-token latent vector and ten expert IDs together. It uses spare row
+  storage on both GPUs and leaves larger batches on the usual transfer path.
+- With the same prerequisites, `NCX_PEER_EARLY=1` starts CPU misses after
+  queuing the mixer, before queuing the shared expert. Each layer still
+  combines all selected experts in the original order.
+
 On a 12-thread PC with six AVX2 workers and a host-staged pool on two Pascal
 cards, Thorough can also measure eight workers alongside the same CPU wakeup
 and GPU overlap settings. It checks the engine log for both worker counts and

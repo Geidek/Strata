@@ -71,7 +71,13 @@ void Engine::setup_experts_peer() {
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;
     ncx::PeerPlan pp;
     if (peer_pool) {
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        if (!peer->p2p() && !pack.is_gguf && arch.cls == ncx::ArchClass::PASCAL)
+            route_history.start_routes(pack, TOPK, GetCurrentProcessId());
+#endif
         if (!ncx::peer_plan_pool(pack, cap[1], pp, err)) {
+            pack.peer_priority.clear();
+            route_history.hits.clear();
             std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
             if (strict) std::exit(6);
             one_card("no expert fits in the peer VRAM budget");

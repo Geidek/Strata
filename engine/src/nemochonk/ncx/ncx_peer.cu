@@ -171,7 +171,7 @@ bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string&
     out.owner.resize(pack.experts.size(), 0);
     std::vector<int> order(pack.experts.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.pool_score(a) > pack.pool_score(b); });
     for (int g : order) {
         const uint64_t bytes = (pack.experts[(size_t)g].bytes + 255ull) & ~255ull;
         if (bytes > cap1 - out.bytes[1]) continue;
@@ -547,7 +547,15 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         return;
     }
     // dev0: hand the inputs over
-    if (!p2p_) {
+    packet_ = !p2p_ && T == 1 && tmax_ >= 2 &&
+              d_ids0 == reinterpret_cast<const int32_t*>(d_lat0 + 768);
+    if (packet_) {
+        PCK_FATAL(cudaMemcpyAsync(h_disp_, d_lat0, nlat + nid, cudaMemcpyDeviceToHost, st0));
+        if (!packet_logged_) {
+            std::fprintf(stderr, "[ncx] staged peer packet: latent and ids\n");
+            packet_logged_ = true;
+        }
+    } else if (!p2p_) {
         PCK_FATAL(cudaMemcpyAsync(h_disp_, d_ids0, nid, cudaMemcpyDeviceToHost, st0));
         PCK_FATAL(cudaMemcpyAsync(h_disp_ + sz_ids_, d_lat0, nlat, cudaMemcpyDeviceToHost, st0));
     }
@@ -556,7 +564,11 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
     PCK_FATAL(cudaSetDevice(dev1_));
     PCK_FATAL(cudaStreamWaitEvent(s1_, ev_in_, 0));
     if (merge_recorded_) PCK_FATAL(cudaStreamWaitEvent(s1_, ev_merge_, 0));  // the landing buffers of the previous layer are consumed
-    if (p2p_) {
+    int32_t* row_ids = d_ids1_;
+    if (packet_) {
+        row_ids = reinterpret_cast<int32_t*>(d_lat1_ + 768);
+        PCK_FATAL(cudaMemcpyAsync(d_lat1_, h_disp_, nlat + nid, cudaMemcpyHostToDevice, s1_));
+    } else if (p2p_) {
         PCK_FATAL(cudaMemcpyPeerAsync(d_ids1_, dev1_, d_ids0, dev0_, nid, s1_));
         PCK_FATAL(cudaMemcpyPeerAsync(d_lat1_, dev1_, d_lat0, dev0_, nlat, s1_));
     } else {
@@ -567,7 +579,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
       set_expert_rows(T);
-      launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+      launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, row_ids, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
       g_probe = pr_; }
     if (timing_) cudaEventRecord(tev1_[1][slot], s1_);
     if (p2p_) {
@@ -590,8 +602,8 @@ void PeerExperts::read_staged_row(int32_t* ids, uint16_t* latent) const {
     // The helper and the CPU only read h_disp_. Wait for its producer, not for
     // the local expert prep and any pending promotion on the main stream.
     PCK_FATAL(cudaEventSynchronize(ev_in_));
-    std::memcpy(ids, h_disp_, 10 * sizeof(*ids));
-    if (latent) std::memcpy(latent, h_disp_ + sz_ids_, 768 * sizeof(*latent));
+    std::memcpy(ids, h_disp_ + (packet_ ? 768 * sizeof(uint16_t) : 0), 10 * sizeof(*ids));
+    if (latent) std::memcpy(latent, h_disp_ + (packet_ ? 0 : sz_ids_), 768 * sizeof(*latent));
 }
 
 void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
