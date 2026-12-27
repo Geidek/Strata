@@ -518,6 +518,34 @@ class NemoChonkTuning(unittest.TestCase):
             self.assertFalse(runner.tuning_applies())
             self.assertEqual(expand.call_count, 2)
 
+    def test_nano_thorough_placement_is_a_fresh_launch_choice(self):
+        import argparse
+        from strata_cli.launch import cmd
+
+        with Home():
+            parser = argparse.ArgumentParser()
+            cmd.add_parsers(parser.add_subparsers())
+            saved = S.LaunchSettings(family="nemochonk", model="Compact", name="Nano",
+                                     tune="thorough", tune_allow_small=True)
+            store.save(saved, "Nano")
+            for mode, opt, expect in (("quick", True, False), ("thorough", False, False), ("thorough", True, True)):
+                argv = ["launch", "--preset", "Nano", "--retune", "--tune", mode]
+                if opt:
+                    argv.append("--tune-allow-small")
+                s, _ = cmd.settings_from_args(parser.parse_args(argv), catalog=catalog(HW_12))
+                self.assertEqual("--tune-allow-small" in S.flags_text(s), expect)
+                self.assertNotIn("nano_placement", s.to_dict())
+                self.assertFalse(S.LaunchSettings.from_dict({**s.to_dict(), "nano_placement": True}).allow_tuning_changes)
+                runner = Runner(s, catalog=catalog(HW_12), retune=True)
+                proc = mock.Mock(returncode=0)
+                proc.poll.return_value = 0
+                proc.stdout.readlines.return_value = []
+                with (mock.patch.object(runner, "tuning_applies", return_value=True),
+                      mock.patch.object(runner, "stop_own_server_for_tuning"),
+                      mock.patch.object(runner, "_spawn", return_value=proc) as spawn):
+                    runner.tune()
+                self.assertEqual("--allow-small-differences" in spawn.call_args.args[0], expect)
+
     def test_retune_uses_the_existing_profile_and_only_exact_candidates(self):
         with Home():
             runner = Runner(S.LaunchSettings(family="nemochonk", model="Compact", name="Nano",

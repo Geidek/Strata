@@ -3522,7 +3522,7 @@ class Runner:
             pass
         argv = self._cli("tune", "auto", self.profile, "--mode", mode, "--output", "json", "--status-file", str(status_file),
                          "--name", (s.name or self.name))
-        if s.tune_allow_small and not self.is_nemochonk():
+        if s.allow_tuning_changes:
             argv.append("--allow-small-differences")
         self.stop_own_server_for_tuning()
         self.emit("tune", "Tuning for the best speed. Close other heavy programs while it measures.", 0)

@@ -1713,7 +1713,7 @@ class TuningScreen(Base):
     def on_mount(self) -> None:
         s = self.ctx.settings
         if s.family == "nemochonk":
-            self.hints = "↑↓ choose   Enter next   Esc back   ? help"
+            self.hints = "↑↓ choose   Enter next   a placement trials on/off   Esc back   ? help"
         items = [Item(["Quick", "about 20 minutes", "checks the most likely gains"], key="quick"),
                  Item(["Thorough", "up to 2 hours", "tries more settings, measures each one several times"], key="thorough"),
                  Item(["Skip", "", "use the default settings (already good on most computers)"], key="skip")]
@@ -1724,6 +1724,9 @@ class TuningScreen(Base):
 
     def refresh_body(self) -> None:
         if self.ctx.settings.family == "nemochonk":
+            on = self.ctx.settings.nano_placement
+            self.query_one("#allowline", Static).update(Text(
+                f"\n  [{'x' if on else ' '}] Thorough only. Try expert placements that may change answers.", style=MUTE))
             return
         on = self.ctx.settings.tune_allow_small
         # (S2: at 80 columns the "press a to change" half wrapped in the middle of its words; the key hint line under the screen says the same)
@@ -1732,6 +1735,9 @@ class TuningScreen(Base):
             f"\n  [{'x' if on else ' '}] Allow settings that change answers very slightly (same quality){tail}", style=MUTE))
 
     def explain(self) -> Text:
+        if self.ctx.settings.family == "nemochonk":
+            return Text("Quick keeps placement unchanged. Press a to include placement trials in Thorough this time. "
+                        "A winning placement can be saved. Use --retune to measure an already tuned preset again.", style=MUTE)
         later = ""
         if self.ctx.fresh_setup and not self.ctx.settings.is_tuned:
             later = " Skip lets you start sooner; you can tune any time later with: strata launch --tune quick."
@@ -1739,9 +1745,11 @@ class TuningScreen(Base):
                     "programs while it measures." + later, style=MUTE)
 
     def action_allow(self) -> None:
-        if self.ctx.settings.family == "nemochonk":
-            return
-        self.ctx.settings.tune_allow_small = not self.ctx.settings.tune_allow_small
+        s = self.ctx.settings
+        if s.family == "nemochonk":
+            s.nano_placement = not s.nano_placement
+        else:
+            s.tune_allow_small = not s.tune_allow_small
         self.paint()
 
     def commit(self) -> None:

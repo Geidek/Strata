@@ -440,7 +440,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if a.tune:
         s.tune = a.tune
     if a.tune_allow_small:
-        s.tune_allow_small = True
+        if s.family == "nemochonk":
+            s.nano_placement = True
+        else:
+            s.tune_allow_small = True
     if a.access:
         s.access = a.access
     if getattr(a, "listen", None):                       # #5917: --listen ADDRESS is the "One address only" way to share
