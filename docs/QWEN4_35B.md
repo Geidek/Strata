@@ -4,6 +4,16 @@ Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q
 shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
+## Quick tuning on two Pascal GPUs
+
+For UD-Q4_K_XL on Windows CUDA, allowing small answer differences lets Quick compare
+layer splits for one chat request at a time. In speed mode a split may lose up to 5%
+of 4K prompt throughput if it generates at least 10% faster and 16K prompt throughput
+does not fall. The tuner compares the median of the paired speed ratios for each
+measurement. Both prompt lengths must be measured in every pair. The usual noise and
+memory checks still apply. Other comparisons keep the 2% prompt limit. Run
+`strata tune report` to see when the tuner used this exception.
+
 ## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
 Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.

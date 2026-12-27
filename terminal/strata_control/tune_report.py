@@ -35,7 +35,8 @@ def _verdict(arm: dict[str, Any]) -> str:
     if status == "failed":
         return f"could not run: {arm.get('reason') or 'the engine stopped'}"
     if arm.get("won"):
-        return f"faster, {against}" if against else "faster"
+        verdict = f"faster, {against}" if against else "faster"
+        return f"{verdict}. {arm['reason']}" if arm.get("reason") else verdict
     if status == "dropped":
         return "slower, stopped after one round"
     return f"not faster by enough: {against}" if against else "not faster by enough"

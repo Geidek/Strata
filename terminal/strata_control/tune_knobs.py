@@ -215,6 +215,7 @@ class Context:
     fixed_env: dict[str, Any] = field(default_factory=dict)
     work_profile: bool = False
     capabilities: frozenset[str] = frozenset()
+    model_name: str = ""  # the PLE shard alone cannot distinguish Qwen4 quantizations
 
 
 HEADROOM = "STRATA_RESIDENT_HEADROOM_GIB"
