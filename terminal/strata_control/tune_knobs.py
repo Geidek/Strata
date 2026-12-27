@@ -216,6 +216,7 @@ class Context:
     work_profile: bool = False
     capabilities: frozenset[str] = frozenset()
     model_name: str = ""  # the PLE shard alone cannot distinguish Qwen4 quantizations
+    fixed_spec: bool = False
 
 
 HEADROOM = "STRATA_RESIDENT_HEADROOM_GIB"
@@ -506,6 +507,9 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
 
             if ctx.family not in arm.families:
                 continue
+            if "--spec" in arm.set_args and ctx.fixed_spec:
+                skip("the draft depth is set manually")
+                continue
             if "--spec" in arm.set_args and ctx.facts.get("qwen_spec") == arm.set_args["--spec"]:
                 skip("the loaded Qwen4 draft layer already uses this depth")
                 continue
@@ -560,6 +564,15 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
 
 def _norm(value: Any) -> str | None:
     return None if value is None else ("" if value is True else str(value))
+
+
+def manual_qwen_spec(cfg: dict[str, Any]) -> list[str] | None:
+    """Distinguish a user override from the generated window replaced by the draft layer."""
+    if "--ple-gguf" in (cfg.get("args") or []):
+        for option in user_args.groups(user_args.capture(cfg)):
+            if option[0].partition("=")[0] == "--spec":
+                return option
+    return None
 
 
 def _current(argv: Sequence[str], flag: str) -> str | None:

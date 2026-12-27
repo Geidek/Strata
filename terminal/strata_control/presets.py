@@ -166,6 +166,10 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
         policy["experts"] = {key: cfg.get(key) for key in ("gpu", "gpu_order", "gpu_roles", "layer_split", "model_name")}
         policy["experts"].update({k: v for k, v in zip(args, args[1:]) if k in
                                   ("--ple-gguf", "--expert-profile", "--layer-split", "--prefill", "--expert-cache")})
+        # Do not let a saved joint split / draft trial override a later manual window.
+        manual = tune_knobs.manual_qwen_spec(cfg)
+        if manual:
+            policy["experts"]["draft_override"] = manual
     return policy
 
 

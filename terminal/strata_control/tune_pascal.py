@@ -15,7 +15,7 @@ SPLIT_COMMIT_ASYNC = "STRATA_SPLIT_COMMIT_ASYNC"
 
 def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
     """Measure layer placement separately from asynchronous commits."""
-    from strata_control.qwen4_family import is_qwen4_model_path
+    from strata_control.qwen4_family import build_of_model_name, is_qwen4_model_path
     from strata_control.tune_knobs import Arm, _current
 
     facts = ctx.facts
@@ -37,17 +37,37 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
             and "--expert-profile" in ctx.base_args
             and not any(a.partition("=")[0] in ("--layer-split", "--split-skip-if-fits") for a in ctx.base_args)):
         live = facts["qwen_cut"]
-        target = 4 * round(10 * costs[1] / sum(costs))
+        ideal = 40 * costs[1] / sum(costs)
+        target = 4 * round(ideal / 4)
         distance = abs(target - live)
         if 12 <= target <= 24 and 4 <= distance <= 8:
             cuts = [target]
+            # A four-layer grid can miss the cost estimate by two full
+            # layers. Only spend the extra trial on an eligible XL split.
+            refine = (ctx.allow_placement and ctx.use == "chat" and ctx.context_tokens >= 65536
+                      and 0 < ctx.vram_mib < 24000 and build_of_model_name(ctx.model_name) == "UD-Q4_K_XL")
+            if refine:
+                nearby = 2 * round(ideal / 2)
+                if 12 <= nearby <= 24 and nearby not in (live, target):
+                    cuts.append(nearby)
             if distance >= 6:
                 between = target + (4 if live > target else -4)
                 if 12 <= between <= 24:
                     cuts.append(between)
+            if refine and mode == "thorough":
+                for neighbor in (target - 2, target + 2):
+                    if 12 <= neighbor <= 24 and neighbor != live and neighbor not in cuts:
+                        cuts.append(neighbor)
             for cut in cuts:
                 arms.append(Arm(f"qwen_split_at_{cut}", f"Run {cut} layers on the first GPU and {40 - cut} on the second",
                                 "placement", {"--layer-split": cut}, classes=("A", "B", "C"), backends=("cuda",)))
+
+            # The generated --spec 2 is replaced by the MTP sidecar at
+            # startup. Compare only against a verified three-token window.
+            if (refine and mode == "thorough" and facts.get("qwen_spec") == 3 and not ctx.fixed_spec
+                    and not any(a.partition("=")[0] in ("--mtp-max-t", "--spec-long-ctx") for a in ctx.base_args)):
+                arms.append(Arm(f"qwen_split_at_{target}_spec4", f"Run {target} layers on the first GPU and verify four tokens",
+                                "placement", {"--layer-split": target, "--spec": 4}, classes=("A", "B", "C"), backends=("cuda",)))
 
     fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
     # The engine checks for presence of STRATA_COMMIT_SYNC, including an explicit "0".

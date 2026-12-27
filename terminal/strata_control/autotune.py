@@ -412,6 +412,10 @@ class Tuner:
                     requested = args[args.index("--layer-split") + 1]
                     if str(eng.facts.get("qwen_cut")) != str(requested):
                         raise StartFailed("UNSUPPORTED", "the requested Qwen4 layer split was not active")
+                    draft = tune_knobs._current(args, "--spec")
+                    if (draft is not None and draft != tune_knobs._current(self.base_args, "--spec")
+                            and str(eng.facts.get("qwen_spec")) != draft):
+                        raise StartFailed("UNSUPPORTED", "the requested Qwen4 draft depth was not active")
                 if self.ctx.family == "nemochonk" and "NCX_CPU_EXPERTS" in env:
                     from strata_control import tune_ncx
                     if not tune_ncx.worker_policy_matches(eng.facts, int(env[tune_ncx.WORKERS])):
@@ -827,7 +831,7 @@ class Tuner:
         r.settings = {"args": chosen_args, "env": chosen_env, "per_request": per_request_chosen}
         cls, fields = "exact", []
         for rep in arms:
-            if rep.won and any(k in chosen_args for k in rep.settings) or (rep.won and any(k in chosen_env for k in rep.env)):
+            if rep.won and rep.settings == chosen_args and rep.env == chosen_env:
                 if tune_knobs.ANSWER_ORDER.index(rep.answer) > tune_knobs.ANSWER_ORDER.index(cls):
                     cls = rep.answer
                 if rep.answer != "exact":
@@ -898,6 +902,8 @@ class Tuner:
         if split:
             # Missing baseline rates would otherwise disappear from the paired ratios.
             for pair in rows:
+                if pair[1].min_avail_mib is None or pair[1].min_avail_mib < self.o.min_free_ram_mib:
+                    return False
                 for run in pair:
                     speeds = [run.decode_tok_s, run.pp_tok_s]
                     if spec.long_tokens:
@@ -1150,7 +1156,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
         allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args,
         fixed_env=dict(cfg.get("env") or {}), work_profile=cfg.get("ui_resource_profile") == "work",
-        model_name=cfg.get("model_name") or "")
+        model_name=cfg.get("model_name") or "",
+        fixed_spec=bool(tune_knobs.manual_qwen_spec(cfg)))
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)

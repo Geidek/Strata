@@ -221,3 +221,114 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
             with self.subTest(kwargs=kwargs):
                 result = self._run_xl_tradeoff(**kwargs)
                 self.assertEqual(result.settings["args"], {})
+
+    def _xl_split_ctx(self):
+        return replace(
+            self._auto_ctx(),
+            model_name="qwen4-35b-a3b-ud-q4_k_xl",
+            context_tokens=65536,
+            vram_mib=8192,
+            allow_placement=True,
+        )
+
+    def _planned_split_cuts(self, ctx, mode="quick"):
+        planned, _ = tune_knobs.plan_arms(ctx, mode=mode)
+        return [p.args["--layer-split"] for p in planned
+                if "--layer-split" in p.args and "--spec" not in p.args]
+
+    def test_xl_joint_window_needs_live_support_and_no_user_override(self):
+        from strata_control import autotune, presets
+
+        base = self._xl_split_ctx()
+        ctx = replace(base, engine_flags=["--layer-split", "--spec"],
+                      facts={**base.facts, "qwen_spec": 3}, base_args=[*base.base_args, "--spec", "2"])
+
+        def joint(c, mode="thorough"):
+            return [p.args for p in tune_knobs.plan_arms(c, mode=mode)[0]
+                    if "--layer-split" in p.args and "--spec" in p.args]
+
+        self.assertEqual(joint(ctx), [{"--layer-split": 16, "--spec": 4}])
+        self.assertEqual(joint(ctx, "quick"), [])
+        for other in (base, replace(ctx, fixed_spec=True), replace(ctx, engine_flags=["--layer-split"]),
+                      replace(ctx, facts={**ctx.facts, "qwen_spec": 4}),
+                      replace(ctx, base_args=[*ctx.base_args, "--mtp-max-t", "3"])):
+            self.assertEqual(joint(other), [])
+        generated = {"args": ctx.base_args, "args_written": ctx.base_args}
+        for manual in (dict(generated, args=[*ctx.base_args[:-1], "3"]),
+                       {"args": ctx.base_args, "user_args": ["--spec=3"]}):
+            self.assertNotEqual(presets.memory_policy(generated), presets.memory_policy(manual))
+            self.assertTrue(autotune.context_from_config(
+                manual, engine_backend="cuda", opts=autotune.Options(), system={"gpus": []}).fixed_spec)
+
+    def test_joint_window_must_be_live_and_only_winning_flags_are_reported(self):
+        from contextlib import contextmanager
+        from strata_control import autotune
+        from tests.tuning.stub_session import FakeClock, StubSession, flag
+
+        base = self._xl_split_ctx()
+        for live, speed, chosen in ((3, 80, False), (4, 68, False), (4, 80, True)):
+            with self.subTest(live=live, speed=speed):
+                ctx = replace(base, engine_flags=["--layer-split", "--spec"],
+                              facts={**base.facts, "qwen_spec": 3}, base_args=[*base.base_args, "--spec", "2"])
+                clock = FakeClock()
+
+                class SplitSession(StubSession):
+                    @contextmanager
+                    def engine(self, args, env, pre_start=None):
+                        with super().engine(args, env, pre_start) as eng:
+                            eng.facts["qwen_cut"] = int(flag(args, "--layer-split") or 10)
+                            if flag(args, "--spec") == "4":
+                                eng.facts["qwen_spec"] = live
+                            measure = eng.measure
+
+                            def measured(spec):
+                                return replace(measure(spec), pp_long_tok_s=1000)
+
+                            eng.measure = measured
+                            yield eng
+
+                def rate(args, env, tune):
+                    if flag(args, "--spec") == "4":
+                        return speed
+                    return 70 if flag(args, "--layer-split") == "16" else 60
+
+                session = SplitSession(model=rate, facts=ctx.facts, clock=clock, noise=0)
+                opts = autotune.Options(mode="thorough", allow_placement=True, per_request=False)
+                result = autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
+                                        system=session.system, quiet=lambda: None).run()
+                expected = {"--layer-split": 16, "--spec": 4} if chosen else {"--layer-split": 16}
+                self.assertEqual(result.settings["args"], expected)
+                self.assertEqual(result.answers["fields"], sorted(expected))
+
+    def test_xl_split_refinement_uses_two_layer_rounding(self):
+        ctx = self._xl_split_ctx()
+
+        # 8 GiB Pascal cards clear the normal floor for the 18-layer candidate.
+        self.assertEqual(self._planned_split_cuts(ctx), [16, 18, 12])
+        self.assertEqual(self._planned_split_cuts(ctx, mode="thorough"), [16, 18, 12, 14])
+
+    def test_xl_split_refinement_keeps_the_live_cut_out(self):
+        # A four-layer gap leaves no room for an intermediate four-layer step.
+        base = self._xl_split_ctx()
+        ctx = replace(base, facts={**base.facts, "qwen_cut": 20})
+        self.assertEqual(self._planned_split_cuts(ctx), [16, 18])
+
+    def test_xl_refinement_guards_keep_non_xl_and_short_context_plans(self):
+        base = self._xl_split_ctx()
+        for ctx in (
+            replace(base, model_name="qwen4-35b-a3b-ud-iq4_xs"),
+            replace(base, context_tokens=65535),
+        ):
+            with self.subTest(model=ctx.model_name, context=ctx.context_tokens):
+                # The existing four-layer planner still applies; only the XL
+                # two-layer refinement is gated by model and context.
+                self.assertEqual(self._planned_split_cuts(ctx), [16, 12])
+
+    def test_xl_split_candidates_need_placement_permission_and_live_auto(self):
+        ctx = self._xl_split_ctx()
+        self.assertEqual(self._planned_split_cuts(replace(ctx, allow_placement=False)), [])
+
+        for explicit in (("--layer-split", "14"), ("--layer-split=14",)):
+            with self.subTest(explicit=explicit):
+                current = replace(ctx, base_args=[*ctx.base_args, *explicit])
+                self.assertEqual(self._planned_split_cuts(current), [])
