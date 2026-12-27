@@ -288,7 +288,7 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
     return None
 
 
-def _gpu_indices(cfg: dict) -> list[int]:
+def _gpu_indices(cfg: dict, *, environ=None) -> list[int]:
     raw = cfg.get("gpu")
     raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [])
     out = []
@@ -301,10 +301,19 @@ def _gpu_indices(cfg: dict) -> list[int]:
         from strata_control import gpu_roles, nemochonk_fit
         roles, _ = gpu_roles.saved_roles(cfg)
         if roles is not None:
+            if _cuda_visibility_overridden(cfg, environ):
+                env = os.environ if environ is None else environ
+                saved = cfg.get("env") or {}
+                # Only PCI-bus-ordered numeric ordinals identify our telemetry cards.
+                if saved.get("CUDA_DEVICE_ORDER", env.get("CUDA_DEVICE_ORDER")) != "PCI_BUS_ID":
+                    return []
+                visible = str(saved.get("CUDA_VISIBLE_DEVICES", env.get("CUDA_VISIBLE_DEVICES", ""))).split(",")
+                if not all(i.isascii() and i.isdecimal() for i in visible):
+                    return []
+                indices = [int(i) for i in visible]
+                return indices if len(indices) == len(set(indices)) else []
             if not out:
                 out = gpu_roles.engine_order(roles)
-            if _cuda_visibility_overridden(cfg):
-                return out or [0]            # a caller-owned visibility list owns CUDA's logical ordinals
             primary_first = nemochonk_fit.main_first_gpu_order(out, roles)
             if primary_first:
                 return primary_first
@@ -357,7 +366,7 @@ def _role_peer_plan(args: list[str], cfg: dict, mine: list[str], model: str, tot
     roles, _ = gpu_roles.saved_roles(cfg)
     if not roles or nemochonk_fit.tier_flag(cfg.get("nemochonk_tier")) != "auto":
         return None
-    cards = _gpu_indices(cfg)
+    cards = _gpu_indices(cfg)[:2]             # NCX uses Main and the first visible Helper, as in setup.
     if len(cards) != 2 or [roles.get(i) for i in cards] != ["main", "helper"]:
         return None
     build = nemochonk_family.build_of_file(model)
@@ -402,9 +411,11 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
         return args
     if str(cfg.get("backend") or "").lower() == "metal":
         return args
-    # Setup writes its automatic peer flags into args_written. Never reuse that pair after the
-    # caller restricts visible devices or switches a card Off. Hand-written flags still win.
-    if ("--peer-pool" in (cfg.get("args_written") or []) and cfg.get("gpu_roles")
+    # Refresh the setup-generated pool. An explicit visibility override invalidates any
+    # setup-generated peer ordinal, including for a fully resident pair.
+    written = cfg.get("args_written") or []
+    refresh_peer = "--peer-pool" in written or ("--peer-device" in written and _cuda_visibility_overridden(cfg, environ))
+    if (refresh_peer and cfg.get("gpu_roles")
             and not any(flag in mine for flag in ("--peer-pool", "--peer-device", "--peer-auto"))):
         args = _drop(_drop(args, "--peer-pool"), "--peer-device")
     profile = nemochonk_family.resource_profile(cfg.get(nemochonk_family.RESOURCE_PROFILE_KEY))
@@ -440,8 +451,8 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
     hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
-    if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
-        cards = _gpu_indices(cfg)
+    cards = _gpu_indices(cfg, environ=environ) if (reserve_mib or hold) and "--vram-gib" not in args and not apu else []
+    if cards:
         lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
         lead = nemochonk_family.vram_cap_gib(lead_gib, reserve_mib, hold)
         if lead:

@@ -260,7 +260,9 @@ class DraftingDefaultNote(unittest.TestCase):
     def test_the_line_is_said_once_and_the_args_are_unchanged(self):
         from unittest import mock
         cfg = {"args": list(self.PACK_ARGS)}
-        with mock.patch.object(K, "_lead_card", return_value=self.RTX5090), mock.patch.object(K, "_card_gib", return_value=31.4), mock.patch("builtins.print") as said:
+        # Keep the launch inputs identical even if Windows reports different free RAM between calls.
+        with mock.patch.object(K, "_lead_card", return_value=self.RTX5090), mock.patch.object(K, "_card_gib", return_value=31.4), \
+                mock.patch.object(K, "_ram_now", return_value=(32.0, 20.0)), mock.patch("builtins.print") as said:
             self.assertEqual(K.engine_args(cfg, announce=False), K.engine_args(cfg, announce=False))
             said.assert_not_called()
             K.engine_args(cfg)

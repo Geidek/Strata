@@ -70,11 +70,61 @@ class NemoChonkGpuRoles(unittest.TestCase):
         role_cfg = {**cfg, "gpu_roles": {"0": "helper", "1": "main"}}
         overridden = {**role_cfg, "env": {"CUDA_VISIBLE_DEVICES": ""}}
         self.assertEqual(child_env(overridden)["CUDA_VISIBLE_DEVICES"], "")
-        self.assertEqual(K._gpu_indices(overridden), [0, 1])
+        self.assertEqual(K._gpu_indices(overridden), [])
 
-        with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0"}, clear=False):
+        with mock.patch.dict("os.environ", {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0"}):
             self.assertEqual(child_env(role_cfg)["CUDA_VISIBLE_DEVICES"], "0")
-            self.assertEqual(K._gpu_indices(role_cfg), [0, 1])
+            self.assertEqual(K._gpu_indices(role_cfg), [0])
+
+    def test_explicit_cuda_visibility_controls_automatic_vram_caps(self):
+        args = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "32768"]
+        cfg = {
+            "arch": "nemochonk", "backend": "cuda", "gpu": [0, 1],
+            "gpu_roles": {"0": "helper", "1": "main"}, "vram_reserve_mib": 1024,
+        }
+        cases = [
+            ("1,0", "PCI_BUS_ID", ["--vram-gib", "10", "--vram-gib1", "7"]),
+            ("1", "PCI_BUS_ID", ["--vram-gib", "10"]),
+            ("1,0", "FASTEST_FIRST", []),
+            ("GPU-abc", "PCI_BUS_ID", []),
+            ("", "PCI_BUS_ID", []),
+        ]
+        with mock.patch.object(K, "_card_gib", side_effect=lambda i, *a, **k: {0: 8.0, 1: 11.0}[i]), \
+                mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+            for visible, order, caps in cases:
+                with self.subTest(visible=visible, order=order):
+                    overridden = {**cfg, "env": {"CUDA_VISIBLE_DEVICES": visible, "CUDA_DEVICE_ORDER": order}}
+                    self.assertEqual(child_env(overridden)["CUDA_VISIBLE_DEVICES"], visible)
+                    self.assertEqual(K.memory_args(args, overridden, []), [*args, *caps])
+
+    def test_explicit_single_device_drops_setup_peer_even_for_resident_pair(self):
+        args = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Compact.strata", "--peer-device", "1"]
+        cfg = {
+            "arch": "nemochonk", "backend": "cuda", "gpu": [0, 1], "gpu_roles": {"0": "helper", "1": "main"},
+            "args_written": args, "env": {"CUDA_VISIBLE_DEVICES": "1"},
+        }
+        with mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+            self.assertEqual(K.memory_args(args, cfg, []), args[:2])
+            self.assertEqual(K.memory_args(args, cfg, ["--peer-device", "1"]), args)
+
+    def test_launch_refreshes_setup_pool_with_multiple_helpers(self):
+        args = [
+            "--model", "C:/m/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "32768",
+            "--peer-device", "1", "--peer-pool",
+        ]
+        cfg = {
+            "arch": "nemochonk", "backend": "cuda", "gpu": [2, 0, 1], "gpu_order": "as_given",
+            "gpu_roles": {"0": "helper", "1": "main", "2": "helper"}, "args_written": args, "args": args,
+            "vram_reserve_mib": 1024,
+        }
+        with mock.patch.object(K, "_card_gib", side_effect=lambda i, *a, **k: {0: 16.0, 1: 11.0, 2: 8.0}[i]), \
+                mock.patch.object(K, "_lead_card", return_value=None), \
+                mock.patch.object(K, "_ram_now", return_value=(64.0, 40.0)):
+            planned = K.engine_args(cfg, announce=False)
+        self.assertEqual(child_env(cfg)["CUDA_VISIBLE_DEVICES"], "1,2,0")
+        self.assertEqual(planned[planned.index("--peer-device") + 1], "1")
+        self.assertEqual(planned.count("--peer-pool"), 1)
+        self.assertEqual(planned[planned.index("--vram-gib1") + 1], "7")
 
     def test_explicit_off_and_invalid_roles_keep_safe_selection(self):
         off = {
