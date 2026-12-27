@@ -48,3 +48,71 @@ class QwenSplitCommitTest(unittest.TestCase):
                 self.assertEqual(tune_pascal.qwen_split_arms(ctx, "quick"), [])
                 with mock.patch.dict(tune_pascal.os.environ, {name: "0"}):
                     self.assertEqual(tune_pascal.qwen_split_arms(self.ctx, "quick"), [])
+
+    def _auto_ctx(self):
+        from strata_control.tune_session import parse_facts
+        log = """strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)
+strata generate: layer split auto: CUDA0 20 SMs at 1.82 GHz -> 1.99 ms per layer, 3.26 GiB free before its session carve
+strata generate: layer split auto: CUDA1 28 SMs at 1.65 GHz -> 1.57 ms per layer, 7.79 GiB free before its session carve
+strata generate: GPU 0: NVIDIA GeForce GTX 1080, compute capability 6.1
+strata generate: resident RAM mode: 13.64 GiB of experts in RAM
+strata serve: layer split: layers 0-9 (CUDA0), 10-39 (CUDA1), one hand-off per window
+strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at chunk 4096), 1636 of them keep their experts in RAM too"""
+        return replace(self.ctx, facts=parse_facts(log), allow_placement=True, engine_flags=["--layer-split"],
+                       base_args=[*self.ctx.base_args, "--expert-profile", "rank.bin", "--vision", "--max-context", "262144"])
+
+    def test_propose_one_cost_based_split_only_with_permission_and_live_auto(self):
+        ctx = self._auto_ctx()
+        self.assertIn("--layer-split", tune_knobs.arm_flags())
+        planned, _ = tune_knobs.plan_arms(ctx)
+        self.assertEqual([p.args for p in planned], [{"--layer-split": 16}])
+        self.assertEqual(tune_knobs.answer_class(planned[0].args), ("placement", ["--layer-split"]))
+        # Reversed timing should move the trial towards the first card.
+        other = replace(ctx, facts={**ctx.facts, "qwen_ms_per_layer": [1.57, 1.99], "qwen_cut": 18})
+        self.assertEqual(tune_knobs.plan_arms(other)[0][0].args, {"--layer-split": 24})
+        for cfg in (replace(ctx, allow_placement=False), replace(ctx, engine_flags=[]), replace(ctx, work_profile=True),
+                    replace(ctx, gpu_count=1), replace(ctx, backend="hip"),
+                    replace(ctx, facts={**ctx.facts, "qwen_cut": 16}),
+                    replace(ctx, facts={**ctx.facts, "qwen_ms_per_layer": None}),
+                    replace(ctx, base_args=[*ctx.base_args, "--layer-split", "14"]),
+                    replace(ctx, base_args=[*ctx.base_args, "--layer-split=14"])):
+            with self.subTest(cfg=cfg):
+                self.assertFalse(any("--layer-split" in p.args for p in tune_knobs.plan_arms(cfg)[0]))
+
+    def test_tuner_requires_observed_cut_and_measured_gain(self):
+        from contextlib import contextmanager
+        from strata_control import autotune
+        from tests.tuning.stub_session import FakeClock, StubSession, flag
+
+        for actual, speed, prompt, expected in ((10, 70, 1000, False), (16, 55, 1000, False),
+                                                (16, 70, 920, False), (16, 70, 1000, True)):
+            with self.subTest(actual=actual, speed=speed, prompt=prompt):
+                ctx = self._auto_ctx()
+                clock = FakeClock()
+
+                class SplitSession(StubSession):
+                    @contextmanager
+                    def engine(self, args, env, pre_start=None):
+                        with super().engine(args, env, pre_start) as eng:
+                            if flag(args, "--layer-split"):
+                                eng.facts["qwen_cut"] = actual
+                            yield eng
+
+                session = SplitSession(model=lambda args, env, tune: speed if flag(args, "--layer-split") else 60,
+                                       pp=lambda args, env: prompt if flag(args, "--layer-split") else 1000,
+                                       facts=ctx.facts, clock=clock, noise=0)
+                opts = autotune.Options(allow_placement=True, per_request=False)
+                result = autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
+                                        system=session.system, total_ram_mib=32000, total_vram_mib=19000, quiet=lambda: None).run()
+                self.assertEqual(result.settings["args"], {"--layer-split": 16} if expected else {})
+                if expected:
+                    self.assertEqual(result.answers["class"], "placement")
+                    self.assertEqual(result.faster_pairs, 2)
+                    self.assertNotIn("--layer-split", ctx.base_args)
+                if prompt == 920:
+                    from strata_cli.launch.runner import tune_words
+                    word, detail = tune_words(vars(result))
+                    self.assertEqual(word, "kept current split")
+                    self.assertIn("8.0% slower", detail)
+                if actual != 16:
+                    self.assertTrue(any(t["status"] == "UNSUPPORTED" for t in result.trials))

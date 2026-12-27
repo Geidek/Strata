@@ -14,22 +14,35 @@ SPLIT_COMMIT_ASYNC = "STRATA_SPLIT_COMMIT_ASYNC"
 
 
 def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
-    """Offer the same commit work without serial host waits between physical stages."""
+    """Time one alternative layer boundary and the asynchronous commit independently."""
     from strata_control.qwen4_family import is_qwen4_model_path
     from strata_control.tune_knobs import Arm, _current
 
     facts = ctx.facts
     if (sys.platform != "win32" or ctx.backend != "cuda" or ctx.family != "flash-next" or ctx.gpu_count != 2
-            or not facts.get("split_commit_supported") or not facts.get("split_lend") or facts.get("batch_slots", 0) > 0):
+            or not facts.get("split_lend") or facts.get("batch_slots", 0) > 0):
         return []
     if not any(is_qwen4_model_path(_current(ctx.base_args, flag)) for flag in ("--ple-gguf", "--native", "--model")):
         return []
     if any(arg.partition("=")[0] in ("--batch", "--slots", "--parallel", "--split-device") for arg in ctx.base_args):
         return []
+    arms = []
+    # The automatic planner may fill every expert of the first few layers on
+    # CUDA0, leaving the other card with most of the cache misses. Compare
+    # one cost-based boundary, rounded to Qwen4's four-layer groups. This
+    # only proposes a trial. The actual timings decide whether to retain it.
+    costs = facts.get("qwen_ms_per_layer")
+    if (costs and ctx.goal == "speed" and not ctx.work_profile and facts.get("resident_ram")
+            and "--expert-profile" in ctx.base_args
+            and not any(a.partition("=")[0] in ("--layer-split", "--split-skip-if-fits") for a in ctx.base_args)):
+        cut = 4 * round(10 * costs[1] / sum(costs))
+        if 12 <= cut <= 24 and 4 <= abs(cut - facts["qwen_cut"]) <= 8:
+            arms.append(Arm(f"qwen_split_at_{cut}", f"Run {cut} layers on the first GPU and {40 - cut} on the second",
+                            "placement", {"--layer-split": cut}, classes=("A", "B", "C"), backends=("cuda",)))
+
     fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
     # The engine checks for presence of STRATA_COMMIT_SYNC, including an explicit "0".
-    if {SPLIT_COMMIT_ASYNC, "STRATA_COMMIT_SYNC"} & fixed:
-        return []
-
-    return [Arm("qwen_split_commit_async", "Overlap decode commits across both GPUs", "exact",
-                env={SPLIT_COMMIT_ASYNC: "1"}, classes=("A", "B", "C"), backends=("cuda",))]
+    if facts.get("split_commit_supported") and not {SPLIT_COMMIT_ASYNC, "STRATA_COMMIT_SYNC"} & fixed:
+        arms.append(Arm("qwen_split_commit_async", "Overlap decode commits across both GPUs", "exact",
+                        env={SPLIT_COMMIT_ASYNC: "1"}, classes=("A", "B", "C"), backends=("cuda",)))
+    return arms

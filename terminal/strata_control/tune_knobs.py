@@ -184,7 +184,7 @@ NEVER: tuple[dict[str, Any], ...] = (
 ANSWER_OF_FLAG: dict[str, str] = {
     "--expert-cache": "placement", "--vram-reserve-mib": "placement", "--adapt-every": "placement",
     "--adapt-swaps": "placement", "--adapt-decay": "placement", "--adapt-min-gain": "placement",
-    "--pcie-frac": "placement", "--spec": "placement", "--mtp": "placement", "--lookup-chain": "placement",
+    "--layer-split": "placement", "--pcie-frac": "placement", "--spec": "placement", "--mtp": "placement", "--lookup-chain": "placement",
     "--kv": "quality", "--adapt-async": "nonrepeatable",
 }
 
@@ -475,7 +475,7 @@ def arm_flags() -> set[str]:
     needs to know which those could be. The arms know, so they say: a flag that is supported but
     undocumented must not turn into a silently skipped arm.
     """
-    out: set[str] = set()
+    out = {"--layer-split"}  # generated only after seeing the live two-card Qwen4 split
     for arm in ARMS:
         out.update(arm.requires_flags())
     return out
