@@ -61,15 +61,21 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
         return replace(self.ctx, facts=parse_facts(log), allow_placement=True, engine_flags=["--layer-split"],
                        base_args=[*self.ctx.base_args, "--expert-profile", "rank.bin", "--vision", "--max-context", "262144"])
 
-    def test_propose_one_cost_based_split_only_with_permission_and_live_auto(self):
+    def test_propose_cost_based_splits_only_with_permission_and_live_auto(self):
         ctx = self._auto_ctx()
         self.assertIn("--layer-split", tune_knobs.arm_flags())
         planned, _ = tune_knobs.plan_arms(ctx)
-        self.assertEqual([p.args for p in planned], [{"--layer-split": 16}])
+        self.assertEqual([p.args for p in planned], [{"--layer-split": 16}, {"--layer-split": 12}])
         self.assertEqual(tune_knobs.answer_class(planned[0].args), ("placement", ["--layer-split"]))
         # Reversed timing should move the trial towards the first card.
         other = replace(ctx, facts={**ctx.facts, "qwen_ms_per_layer": [1.57, 1.99], "qwen_cut": 18})
-        self.assertEqual(tune_knobs.plan_arms(other)[0][0].args, {"--layer-split": 24})
+        self.assertEqual([p.args["--layer-split"] for p in tune_knobs.plan_arms(other)[0]], [24, 20])
+        for live, expected in ((10, [16, 12]), (11, [16]), (12, [16]), (16, []), (22, [16, 20]), (25, [])):
+            with self.subTest(live=live):
+                current = replace(ctx, facts={**ctx.facts, "qwen_cut": live})
+                self.assertEqual([p.args["--layer-split"] for p in tune_knobs.plan_arms(current)[0]], expected)
+        remaining, _ = tune_knobs.plan_arms(ctx, history_bad={"qwen_split_at_16"})
+        self.assertEqual([p.args for p in remaining], [{"--layer-split": 12}])
         for cfg in (replace(ctx, allow_placement=False), replace(ctx, engine_flags=[]), replace(ctx, work_profile=True),
                     replace(ctx, gpu_count=1), replace(ctx, backend="hip"),
                     replace(ctx, facts={**ctx.facts, "qwen_cut": 16}),
@@ -116,3 +122,28 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
                     self.assertIn("8.0% slower", detail)
                 if actual != 16:
                     self.assertTrue(any(t["status"] == "UNSUPPORTED" for t in result.trials))
+
+    def test_select_intermediate_cut_when_larger_move_slows_prompt_reading(self):
+        from contextlib import contextmanager
+        from strata_control import autotune
+        from tests.tuning.stub_session import FakeClock, StubSession, flag
+
+        class SplitSession(StubSession):
+            @contextmanager
+            def engine(self, args, env, pre_start=None):
+                with super().engine(args, env, pre_start) as eng:
+                    eng.facts["qwen_cut"] = int(flag(args, "--layer-split") or 10)
+                    yield eng
+
+        ctx = self._auto_ctx()
+        clock = FakeClock()
+        session = SplitSession(model=lambda args, env, tune: {"16": 66, "12": 63}.get(flag(args, "--layer-split"), 59),
+                               pp=lambda args, env: 630 if flag(args, "--layer-split") == "16" else 660,
+                               facts=ctx.facts, clock=clock, noise=0)
+        opts = autotune.Options(allow_placement=True, per_request=False)
+        result = autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
+                                system=session.system, total_ram_mib=32000, total_vram_mib=19000, quiet=lambda: None).run()
+        self.assertEqual(result.settings, {"args": {"--layer-split": 12}, "env": {}, "per_request": {}})
+        self.assertEqual(result.faster_pairs, 2)
+        self.assertEqual(result.answers["class"], "placement")
+        self.assertEqual(result.runs, 7)
