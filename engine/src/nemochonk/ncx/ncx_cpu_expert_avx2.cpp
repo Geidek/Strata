@@ -25,6 +25,16 @@ inline float sb_scale(const uint8_t* sb, int j) {
     return D * ((float)sb[2 + j] * (1.0f / 255.0f));
 }
 
+// A 256-weight block shares one half-precision D. Decode the four byte
+// scales together, preserving D * (q * (1/255)) and the group order.
+inline __m128 group_scales(const uint8_t* sb) {
+    const __m128 d = _mm_cvtph_ps(_mm_cvtsi32_si128(sb[0] | (sb[1] << 8)));
+    int packed;
+    std::memcpy(&packed, sb + 2, sizeof(packed));
+    const __m128i q = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(packed));
+    return _mm_mul_ps(_mm_shuffle_ps(d, d, 0), _mm_mul_ps(_mm_cvtepi32_ps(q), _mm_set1_ps(1.0f / 255.0f)));
+}
+
 // R rows share one x load per group. Constant byte offsets for the (index, sign)
 // pairs avoid copying each sub-block onto the stack and shifting it at runtime.
 template <int R>
@@ -33,6 +43,8 @@ inline void rows_e8p_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int n
     for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
     for (int s = 0; s < nsb; ++s) {
         const float* xs = x + s * 256;
+        __m128 scales[R];
+        for (int r = 0; r < R; ++r) scales[r] = group_scales(rowp0 + (size_t)r * rowb + (size_t)s * 70);
         for (int j = 0; j < 4; ++j) {
             __m256 b[R][2];
             // Spell out both FMA chains so MSVC can keep the partial sums in registers.
@@ -49,8 +61,8 @@ inline void rows_e8p_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int n
             step(0); step(1); step(2); step(3);
             step(4); step(5); step(6); step(7);
             for (int r = 0; r < R; ++r) {
-                const uint8_t* sb = rowp0 + (size_t)r * rowb + (size_t)s * 70;
-                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_set1_ps(sb_scale(sb, j)), acc[r]);
+                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_broadcastss_ps(scales[r]), acc[r]);
+                scales[r] = _mm_shuffle_ps(scales[r], scales[r], _MM_SHUFFLE(0, 3, 2, 1));
             }
         }
     }
@@ -65,6 +77,8 @@ inline void rows_s3_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int ns
         const float* xs = x + s * 256;
         const uint8_t* sbp[R];
         for (int r = 0; r < R; ++r) sbp[r] = rowp0 + (size_t)r * rowb + (size_t)s * 102;
+        __m128 scales[R];
+        for (int r = 0; r < R; ++r) scales[r] = group_scales(sbp[r]);
         for (int j = 0; j < 4; ++j) {
             __m256 b[R][2];
             auto step = [&](int u) {
@@ -81,8 +95,10 @@ inline void rows_s3_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int ns
             };
             step(0); step(1); step(2); step(3);
             step(4); step(5); step(6); step(7);
-            for (int r = 0; r < R; ++r)
-                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_set1_ps(sb_scale(sbp[r], j)), acc[r]);
+            for (int r = 0; r < R; ++r) {
+                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_broadcastss_ps(scales[r]), acc[r]);
+                scales[r] = _mm_shuffle_ps(scales[r], scales[r], _MM_SHUFFLE(0, 3, 2, 1));
+            }
         }
     }
     for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
