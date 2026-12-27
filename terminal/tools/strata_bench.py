@@ -39,6 +39,7 @@ import datetime
 import getpass
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -193,7 +194,10 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
 def digest(r: dict) -> dict:
     """The numbers of one request, the engine's own where it reported them."""
     u, t = r.get("usage") or {}, r.get("timings") or {}
-    gen = u.get("completion_tokens") or r.get("pieces") or 0
+    gen = u.get("completion_tokens")
+    if gen is None:
+        # A streamed delta can contain several tokens or part of one.
+        gen = t.get("predicted_n")
     prompt_tokens = u.get("prompt_tokens")
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
     if cached is None:
@@ -201,9 +205,15 @@ def digest(r: dict) -> dict:
     read = t.get("prompt_n")
     if read is None and prompt_tokens is not None and cached is not None:
         read = prompt_tokens - cached
-    dec, dsrc = t.get("predicted_per_second"), "engine"
-    if dec is None and r.get("first") is not None and gen > 1 and r["total"] > r["first"]:
-        dec, dsrc = round((gen - 1) / (r["total"] - r["first"]), 1), "client"
+    dec, dsrc = None, None
+    if isinstance(gen, (int, float)) and gen > 1:
+        engine_dec = t.get("predicted_per_second")
+        if isinstance(engine_dec, (int, float)) and math.isfinite(engine_dec) and engine_dec > 0:
+            dec, dsrc = engine_dec, "engine"
+        else:
+            first, total = r.get("first"), r.get("total")
+            if first is not None and total > first:
+                dec, dsrc = round((gen - 1) / (total - first), 1), "client"
     pp, psrc = t.get("prompt_per_second"), "engine"
     if pp is None:
         pp, psrc = None, None
@@ -339,6 +349,8 @@ class Suite:
                                       "prompt_tps": stat(r["prompt_tps"] for r in good),
                                       "ttft_s": stat(r["ttft_s"] for r in good),
                                       "prompt_tokens": stat(r["prompt_tokens"] for r in good),
+                                      "generated_tokens": stat(r["generated_tokens"] for r in good),
+                                      "decode_tps": stat(r["decode_tps"] for r in good),
                                       "reused_tokens": stat(r["reused_tokens"] or 0 for r in good)}
 
     def agent_files(self) -> list[tuple[str, str]]:
@@ -459,6 +471,8 @@ def summary_metrics(out: dict) -> dict:
     m = {"chat decode tok/s": out["chat"].get("decode_tps"), "chat first token (s)": out["chat"].get("ttft_s")}
     for k, v in out["prompts"].items():
         m[f"{k} prompt tok/s"] = v.get("prompt_tps")
+        m[f"{k} generated tokens"] = v.get("generated_tokens")
+        m[f"{k} decode tok/s"] = v.get("decode_tps")
         m[f"{k} first token (s)"] = v.get("ttft_s")
     a = out["agent"]
     if a:
@@ -934,8 +948,15 @@ def results_table(out: dict) -> list[str]:
         lines.append(row("short chat", fmt(c.get("prompt_tokens"), 0), "0", fmt(c.get("generated_tokens"), 0),
                          (c.get("ttft_s") or {}).get("n", 0), "not measured", fmt(c.get("decode_tps")), fmt(c.get("ttft_s"), 2)))
     for k, v in out["prompts"].items():
-        lines.append(row(f"{k} prompt, fresh", fmt(v.get("prompt_tokens"), 0), fmt(v.get("reused_tokens"), 0), str(LONG_MAX_TOKENS) + " cap",
-                         (v.get("ttft_s") or {}).get("n", 0), fmt(v.get("prompt_tps")), "not measured", fmt(v.get("ttft_s"), 2)))
+        gen = fmt(v["generated_tokens"], 0) if "generated_tokens" in v else str(LONG_MAX_TOKENS) + " cap"   # old reports: cap only
+        runs = (v.get("ttft_s") or {}).get("n", 0)
+        dec = fmt(v.get("decode_tps"))
+        if "decode_tps" in v:
+            decode_n = (v.get("decode_tps") or {}).get("n", 0)
+            if decode_n != runs:
+                dec += f" (n={decode_n})"
+        lines.append(row(f"{k} prompt, fresh", fmt(v.get("prompt_tokens"), 0), fmt(v.get("reused_tokens"), 0), gen,
+                         runs, fmt(v.get("prompt_tps")), dec, fmt(v.get("ttft_s"), 2)))
     a = out["agent"]
     if a:
         n = len([s for s in a["sessions"] if len(s) > 1])
@@ -952,7 +973,7 @@ def render_readme(res: dict) -> str:
     model = (model_label(mc) if mc.get("model") else mc.get("quant")) or "model not read"
     L = [f"# Community benchmark on {gpu}", "",
          f"Measured on {res['date']} with `tools/strata_bench.py` (suite {SCHEMA}, {p['runs']} runs per test, medians with ranges). "
-         f"Speeds are the engine's own timings; first-token times are measured by the client over HTTP. Speed only: no "
+         f"Decode uses engine timings where available and client timings otherwise. The client measures time to first token over HTTP. Speed only: no "
          f"correctness check was run.", "",
          "## Hardware and software", "",
          f"- GPU and VRAM: {gpu}, {vram}",
@@ -1036,8 +1057,13 @@ def compare_table(old: dict, new: dict) -> str:
         ch = f"{(y - x) / x * 100:+.1f}%" if x and y is not None else ""
         rows.append(f"{k:32s} {('-' if x is None else format(x, '.2f')):>12s} {('-' if y is None else format(y, '.2f')):>12s} {ch:>9s}")
     ho, hn = old["machine"], new["machine"]
-    notes = [f"  {n}: {ho.get(f)} -> {hn.get(f)}" for n, f in (("GPU", "gpu"), ("engine", "engine_version"), ("model", "model"), ("quant", "quant"),
-                                                              ("context", "context")) if ho.get(f) != hn.get(f)]
+    notes = [f"  {n}: {ho.get(f)} -> {hn.get(f)}" for n, f in (("GPU", "gpu"), ("CPU", "cpu"), ("engine", "engine_version"), ("model", "model"),
+                                                              ("quant", "quant"), ("context", "context")) if ho.get(f) != hn.get(f)]
+    old_engine_info = ho.get("engine_info") or {}
+    new_engine_info = hn.get("engine_info") or {}
+    for key in ("kv", "kv_resident", "expert_slots", "expert_cache_mib", "arena_mib", "pool_workers", "prefill_cap", "drafting", "mtp_max"):
+        if old_engine_info.get(key) != new_engine_info.get(key):
+            notes.append(f"  {key}: {old_engine_info.get(key)} -> {new_engine_info.get(key)}")
     ao, an = (old.get("results") or {}).get("agent") or {}, (new.get("results") or {}).get("agent") or {}
     if ao and an:
         co, cn = ao.get("corpus"), an.get("corpus")
