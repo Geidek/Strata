@@ -1,5 +1,6 @@
 """Verify the settings the two Windows CUDA engines actually measure."""
 import os
+import tempfile
 from unittest import TestCase, mock
 
 from strata_control import autotune, presets, tune_knobs, tune_ncx
@@ -56,3 +57,58 @@ class NanoTuning(TestCase):
         facts = parse_facts(log)
         self.assertEqual((facts["qwen_spec"], facts["qwen_min_p"]), (3, 0.5))
         self.assertNotIn("qwen_spec", parse_facts(log + "\nengine started: strata.exe --serve --spec 2"))
+
+
+class NanoServe(TestCase):
+    def setUp(self):
+        from serve import server
+        from strata_control import nemochonk_family
+        self.server = server
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        env = mock.patch.dict(os.environ, STRATA_PRESET_DIR=directory.name, STRATA_NO_PRESET="")
+        env.start()
+        self.addCleanup(env.stop)
+        self.cfg = {"family": "nemochonk", "exe": "component:strata-nemochonk",
+                    "gpu": [0, 1], "gpu_roles": {"0": "helper", "1": "main"},
+                    "args": ["--model", nemochonk_family.build_file("Compact"), "--ctx", "262144",
+                             "--vision", "Vision.strata", "--vision-mode", "cpu"]}
+        self.identity = {"memory_policy": presets.memory_policy(self.cfg), "model": {"sha256_shard1": "abc"}}
+        for patch in (mock.patch.object(presets, "current_identity", return_value=self.identity),
+                      mock.patch("strata_control.engine_component.expand", return_value="selected.exe"),
+                      mock.patch.object(tune_ncx, "supported", return_value=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def save(self, **settings):
+        presets.create({"outcome": "improved", "settings": settings},
+                       choices=presets.choices_from_config(self.cfg), identity=self.identity)
+
+    def test_server_passes_winner_to_child_only(self):
+        winner = {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", "NCX_PP_X16": "0"}
+        self.save(env=winner)
+        run = self.server._startup_tuning(self.cfg)
+        child = self.server.child_env(run)
+        self.assertEqual({k: child.get(k) for k in winner}, winner)
+        self.assertEqual(run, {**self.cfg, "env": winner})
+        self.assertNotIn("env", self.cfg)
+        with mock.patch.dict(os.environ, STRATA_NO_PRESET="1"):
+            self.assertIs(self.server._startup_tuning(self.cfg), self.cfg)
+        with mock.patch.object(tune_ncx, "supported", return_value=False):
+            self.assertIs(self.server._startup_tuning(self.cfg), self.cfg)
+        with mock.patch.object(self.server, "apply_saved_tuning") as apply:
+            for cfg in ({**self.cfg, "backend": "hip"}, {**self.cfg, "args": ["--model", "custom.gguf"]}):
+                self.assertIs(self.server._startup_tuning(cfg), cfg)
+            apply.assert_not_called()
+
+    def test_reject_foreign_settings_and_changed_placement(self):
+        for settings in ({"args": {"--spec": 3}}, {"env": {"OTHER": "1"}},
+                         {"per_request": {"spec": 3}}, {"env": {tune_ncx.WAIT: "invalid"}}):
+            with self.subTest(settings=settings):
+                self.save(**settings)
+                self.assertIs(self.server._startup_tuning(self.cfg), self.cfg)
+        self.save(env={tune_ncx.WAIT: "1"})
+        moved = {**self.cfg, "gpu_roles": {"0": "main", "1": "helper"}}
+        with mock.patch.object(presets, "current_identity", return_value={
+                **self.identity, "memory_policy": presets.memory_policy(moved)}):
+            self.assertIs(self.server._startup_tuning(moved), moved)

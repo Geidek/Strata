@@ -11115,6 +11115,16 @@ def thinking_level_line(config_effort: str | None, inkling: bool, source: str | 
     return None
 
 
+def _startup_tuning(cfg: dict) -> dict:
+    """Custom engines skip Flash-Next settings. Native NCX has its own scheduler presets."""
+    if nemochonk_kind.is_nemochonk(cfg):
+        if cfg.get("family") != "nemochonk" or os.environ.get("STRATA_NO_PRESET") or not nemochonk_kind.tuning_supported(cfg):
+            return cfg
+    elif hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or muse_kind.is_muse(cfg):
+        return cfg
+    return apply_saved_tuning(cfg)
+
+
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
@@ -11266,8 +11276,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
-        cfg = apply_saved_tuning(cfg)
+    if a.config and a.engine == "strata":
+        cfg = _startup_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:

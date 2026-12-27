@@ -2,7 +2,7 @@
 
 The program is the native CUDA engine of PR #10138 (engine/src/nemochonk/nc_main.cpp, `run_serve`); this module and tools/nemochonk_mock_engine.py follow what that code really prints and takes.
 The program takes token ids and gives token ids (the chat template, the Tekken v15 tokenizer, reasoning effort and the tool-call spelling are all on this side: tools/nemochonk_tokenizer.py and
-serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, `--batch`, the expert profile, the saved tuning).  So
+serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, `--batch`, the expert profile, Flash-Next tuning).  Native NCX scheduling presets only change the child environment.  So
 `engine_args` returns the config's own arguments (the launcher wrote the model, context, memory and drafting flags) and every step that would rewrite them is skipped by one test,
 `is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
 
@@ -70,6 +70,17 @@ def is_nemochonk(cfg: dict | None) -> bool:
         return True
     exe = str(cfg.get("exe") or "")
     return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
+
+
+def tuning_supported(cfg: dict, *, root: Path | None = None) -> bool:
+    """The launcher and server must agree on the selected NCX executable and pack."""
+    from strata_control import engine_component as ec, tune_ncx
+    try:
+        if str(cfg.get("backend") or "cuda").lower() != "cuda" or not nemochonk_family.build_of_file(model_path(cfg)):
+            return False
+        return tune_ncx.supported(ec.expand(cfg["exe"], cfg, root=root, full=False))
+    except (OSError, ValueError, TypeError, KeyError, ec.EngineMissing):
+        return False
 
 
 def is_nemochonk_exe(exe) -> bool:
