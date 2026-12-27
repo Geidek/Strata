@@ -10,8 +10,8 @@ What it does (TUNING-SPEC.md sections 5-6, measured on five machines):
    one engine.
 3. Accepts a candidate only if the **median of its per-round ratios** to the base beats the noise: at least +3%, and twice
    the drift and twice the A/A gap measured on the base runs, in every round (quick) or at least 4 of 5 (thorough
-   confirm), without losing more than 2% elsewhere (prompt speed). A gain the noise can explain is not a gain: the result
-   is then "your current settings are already the fastest" and nothing changes.
+   confirm). Prompt loss is normally capped at 2%. For opt-in Qwen4 XL splits, Quick may trade up to 5% at 4K
+   for at least 10% faster decode when 16K throughput holds. The noise threshold still applies.
 4. Guards before every start: free RAM, free graphics memory, other engines running, the CPU busy with something else.
    A candidate that does not fit is skipped, never started. A candidate must not use more memory than the base the user
    asked for (so "leave 20% for my work" is respected). The first crash stops the stage.
@@ -682,15 +682,21 @@ class Tuner:
                 continue
             rep.status = "tested"
             if (len(ratios) >= per_arm and end_base is not None and end_base.status == "PASS"
-                    and self._validated(rows, rep.env, spec, um)):
+                    and self._validated(rows, rep.env, spec, um, split="--layer-split" in p.args)):
                 if is_win(ratios, pps, threshold=threshold):
                     rep.won = True
                     winners.append(rep)
                 elif ("--layer-split" in p.args and um == "chat" and pps and statistics.median(pps) < 0.98
                       and is_win(ratios, [], threshold=threshold)):
-                    split_tradeoff = (f"The alternative layer split generated tokens {100 * (statistics.median(ratios) - 1):.1f}% faster "
-                                      f"but read shorter prompts {100 * (1 - statistics.median(pps)):.1f}% slower. "
-                                      "Your current settings were kept.")
+                    # Decode already cleared the noise and faster-round checks.
+                    rep.reason = self._xl_prompt_tradeoff(rows, spec)
+                    if rep.reason:
+                        rep.won = True
+                        winners.append(rep)
+                    else:
+                        split_tradeoff = (f"The alternative layer split generated tokens {100 * (statistics.median(ratios) - 1):.1f}% faster "
+                                          f"but read shorter prompts {100 * (1 - statistics.median(pps)):.1f}% slower. "
+                                          "Your current settings were kept.")
                 elif is_win(ratios, pps, threshold=1 + o.margin):
                     noise_limited = True
                     if r.noise["noisy"] and um == "chat":
@@ -728,7 +734,7 @@ class Tuner:
                     else [c.pp_tok_s / b.pp_tok_s for b, c in final_pairs if c.pp_tok_s and b.pp_tok_s]
                 need = max(2, int(math.ceil(0.8 * len(ratios)))) if len(ratios) >= 5 else len(ratios)
                 if (len(ratios) != n or not is_win(ratios, pps, threshold=threshold, need=need)
-                        or not self._validated(final_pairs, chosen_env, confirm_spec, fu)):
+                        or not self._validated(final_pairs, chosen_env, confirm_spec, fu, split="--layer-split" in chosen_args)):
                     if len(ratios) != n:
                         r.outcome, r.reason_code = "inconclusive", "not_tried"
                         r.message = "Confirmation was incomplete. No settings were saved."
@@ -863,8 +869,37 @@ class Tuner:
         self._say("done", r.message or "Done")
 
     # ---- helpers
-    def _validated(self, rows: list[tuple[RunResult, RunResult]], env: dict[str, Any], spec: RequestSet, use: str) -> bool:
-        """A storage win needs measured RAM and both prompt rates, including after a fresh start."""
+    def _xl_prompt_tradeoff(self, rows: list[tuple[RunResult, RunResult]], spec: RequestSet) -> str:
+        """Explain an allowed 4K loss on a Qwen4 XL layer split, or keep the normal limit."""
+        ctx, o = self.ctx, self.o
+        if (o.mode != "quick" or o.confirm_pairs or o.goal != "speed" or o.use != "chat"
+                or not ctx.allow_placement or o.concurrency != 1 or ctx.gpu_count != 2 or ctx.backend != "cuda"
+                or not ctx.facts.get("qwen_ms_per_layer") or len(rows) < 2
+                or spec.pp_tokens != 4096 or spec.long_tokens != 16384):
+            return ""
+        from strata_control.qwen4_family import build_of_model_name
+        if build_of_model_name(ctx.model_name) != "UD-Q4_K_XL":
+            return ""
+        decode = statistics.median(c.decode_tok_s / b.decode_tok_s for b, c in rows)
+        short = statistics.median(c.pp_tok_s / b.pp_tok_s for b, c in rows)
+        long = statistics.median(c.pp_long_tok_s / b.pp_long_tok_s for b, c in rows)
+        if decode < 1.10 or short < 0.95 or long < 1.0:
+            return ""
+        return (f"Qwen4 XL prioritized output. 4K prompt throughput fell {100 * (1 - short):.1f}% "
+                f"and 16K prompt throughput changed by {100 * (long - 1):+.1f}%.")
+
+    def _validated(self, rows: list[tuple[RunResult, RunResult]], env: dict[str, Any], spec: RequestSet, use: str,
+                   *, split: bool = False) -> bool:
+        """Require complete measurements before comparing prompt rates, including after a fresh start."""
+        if split:
+            # Missing baseline rates would otherwise disappear from the paired ratios.
+            for pair in rows:
+                for run in pair:
+                    speeds = [run.decode_tok_s, run.pp_tok_s]
+                    if spec.long_tokens:
+                        speeds.append(run.pp_long_tok_s)
+                    if run.status != "PASS" or not all(v and math.isfinite(v) and v > 0 for v in speeds):
+                        return False
         cache = any(k in env for k in tune_knobs.CACHE_ENV)
         if cache and any(c.min_avail_mib is None or c.min_avail_mib < self.o.min_free_ram_mib
                          or not (b.pp_tok_s and c.pp_tok_s) for b, c in rows):
@@ -1110,7 +1145,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
         allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args,
-        fixed_env=dict(cfg.get("env") or {}), work_profile=cfg.get("ui_resource_profile") == "work")
+        fixed_env=dict(cfg.get("env") or {}), work_profile=cfg.get("ui_resource_profile") == "work",
+        model_name=cfg.get("model_name") or "")
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)

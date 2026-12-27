@@ -147,3 +147,77 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
         self.assertEqual(result.faster_pairs, 2)
         self.assertEqual(result.answers["class"], "placement")
         self.assertEqual(result.runs, 7)
+
+    def _run_xl_tradeoff(self, *, mode="quick", model_name="qwen4-35b-a3b-ud-q4_k_xl", decode=1.10,
+                         pp4k=0.95, pp16k=1.0, missing=None, allow_placement=True):
+        from contextlib import contextmanager
+        from strata_control import autotune
+        from tests.tuning.stub_session import FakeClock, StubSession, flag
+
+        ctx = replace(self._auto_ctx(), model_name=model_name, context_tokens=262144,
+                      allow_placement=allow_placement)
+        clock = FakeClock()
+
+        class SplitSession(StubSession):
+            @contextmanager
+            def engine(self, args, env, pre_start=None):
+                with super().engine(args, env, pre_start) as eng:
+                    cut = flag(args, "--layer-split")
+                    eng.facts["qwen_cut"] = int(cut) if cut else 10
+                    measure = eng.measure
+
+                    def measured(spec):
+                        result = measure(spec)
+                        if cut == "16":
+                            result.pp_tok_s = 1000 * pp4k
+                            if missing == "candidate_4k":
+                                result.pp_tok_s = None
+                        elif not cut and missing == "base_4k":
+                            result.pp_tok_s = None
+                        if spec.long_tokens:
+                            result.pp_long_tok_s = 1000 * (pp16k if cut == "16" else 1.0)
+                            if cut == "16" and missing == "candidate_16k":
+                                result.pp_long_tok_s = None
+                            elif not cut and missing == "base_16k":
+                                result.pp_long_tok_s = None
+                        return result
+
+                    eng.measure = measured
+                    yield eng
+
+        session = SplitSession(
+            model=lambda args, env, tune: 60 * (decode if flag(args, "--layer-split") == "16" else 1.0),
+            pp=lambda args, env: 1000 * (pp4k if flag(args, "--layer-split") == "16" else 1.0),
+            facts=ctx.facts, clock=clock, noise=0,
+        )
+        opts = autotune.Options(mode=mode, allow_placement=allow_placement, per_request=False)
+        return autotune.Tuner(session, ctx.base_args, {}, ctx, opts, clock=clock, sleep=clock.sleep,
+                              system=session.system, total_ram_mib=32000, total_vram_mib=19000,
+                              quiet=lambda: None).run()
+
+    def test_quick_xl_split_allows_exact_five_percent_4k_tradeoff(self):
+        result = self._run_xl_tradeoff()
+
+        self.assertEqual(result.settings["args"], {"--layer-split": 16})
+        self.assertEqual(result.answers["class"], "placement")
+        self.assertEqual(result.chosen["long_tokens"], 16384)
+        self.assertEqual(result.chosen["pp_tok_s"], 950.0)
+        self.assertEqual(result.chosen["pp_long_tok_s"], 1000.0)
+
+    def test_xl_split_tradeoff_exception_requires_its_exact_metrics_and_scope(self):
+        rejected = (
+            {"decode": 1.099},                 # paired decode median must reach 1.10
+            {"pp16k": 0.999},                  # 16K throughput may not fall
+            {"pp4k": 0.949},                   # 4K loss may not exceed 5%
+            {"missing": "candidate_4k"},
+            {"missing": "base_4k"},
+            {"missing": "candidate_16k"},
+            {"missing": "base_16k"},
+            {"model_name": "qwen4-35b-a3b-ud-iq4_xs"},  # other quants keep the 2% gate
+            {"mode": "thorough"},              # 32K/96K prompts do not satisfy the 16K condition
+            {"allow_placement": False},
+        )
+        for kwargs in rejected:
+            with self.subTest(kwargs=kwargs):
+                result = self._run_xl_tradeoff(**kwargs)
+                self.assertEqual(result.settings["args"], {})
