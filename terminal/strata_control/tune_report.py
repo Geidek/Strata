@@ -76,6 +76,8 @@ def build(result: dict[str, Any], preset_name: str | None = None) -> str:
             lines.append(f"The slowest run with the new scheduler ({lead['slowest_tok_s']:.1f} tok/s) beat the fastest run "
                          f"with the current settings ({lead['fastest_base_tok_s']:.1f} tok/s) by {lead['min_gain_pct']:.1f}%. "
                          f"This comparison required at least {lead['required_pct']:.1f}%.")
+            if noise.get("slow_final_reference"):
+                lines.append("The final reference was slower than both paired references. It was included in the range check.")
         elif noise.get("threshold_pct") is not None:
             lines.append(f"To count, a setting had to be at least +{float(noise['threshold_pct']):.1f}% faster; identical runs on this PC differed by "
                          f"{float(noise.get('aa_gap') or 0.0) * 100:.1f}%.")

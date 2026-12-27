@@ -754,7 +754,19 @@ class Tuner:
         # ---- result
         if end_base is not None and end_base.status == "PASS" and drift > 0.03 and winners:
             gain_guess = statistics.median([metric(c, fu) / metric(b, fu) for b, c in final_pairs]) - 1.0 if final_pairs else 0.0
-            if gain_guess < 2 * drift:
+            # The last reference is unpaired. A slow final run cannot inflate a
+            # lead already measured against the fastest reference. Require both
+            # paired references to agree before accepting this NCX exception.
+            paired = mb[:-1]
+            slow_final = (r.noise.get("ncx_clear_lead") and len(paired) >= 2
+                          and mb[-1] < min(paired)
+                          and max(paired) / min(paired) - 1 <= STAGE_GAP_NOISY
+                          and gain_guess >= 2 * aa)
+            if gain_guess < 2 * drift and slow_final:
+                r.noise["slow_final_reference"] = True
+                r.notes.append("The final reference slowed down. The paired references agreed and every scheduler "
+                               "run beat the fastest reference.")
+            elif gain_guess < 2 * drift:
                 chosen_args, chosen_env, winners, final_pairs = {}, {}, [], []
                 per_request_chosen = {}
                 r.outcome = "inconclusive"
