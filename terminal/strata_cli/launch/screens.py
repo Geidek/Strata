@@ -98,7 +98,7 @@ def drafting_choice_available(ctx, family: str | None = None) -> bool:
     return drafting.hardware_support(backend, archs).can_run
 
 
-def flow_for(ctx, family: str | None = None) -> list[str]:
+def flow_for(ctx, family: str | None = None, model: str | None = None) -> list[str]:
     """The steps of this computer: the Cards step exists only when two or more graphics cards can be used; the Drafting step only for
     Qwen3.8-Flash-Next on a computer that can run DFlash2; Tencent Hy4-Flash skips Qwen-only steps (drafting, parallel, tuning, advanced)."""
     fam = family if family is not None else getattr(getattr(ctx, "settings", None), "family", None)
@@ -111,6 +111,12 @@ def flow_for(ctx, family: str | None = None) -> list[str]:
             return ["model", "folder", "cards", "context", "pictures", "drafting", "parallel", "access", "save"]
         return ["model", "folder", "context", "pictures", "drafting", "parallel", "access", "save"]
     ids = [sid for sid, _ in STEPS]
+    if fam == "nemochonk":
+        s = ctx.settings
+        chosen = model if family is not None else s.model
+        path = s.model_path if (fam, chosen) == (s.family, s.model) else None
+        if not S.nemochonk_tuning_target(ctx.computer, chosen, path):
+            ids.remove("tuning")
     if len(ctx.computer.usable_gpus) < 2:
         ids.remove("cards")
     if drafting_choice_available(ctx, family):
@@ -690,7 +696,9 @@ class ModelScreen(Base):
         exists only for some families); it changes while the cursor moves, never after the model is chosen."""
         m = self.menu()
         cur = m.current if m is not None else None
-        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
+        if cur is not None and isinstance(cur.key, tuple):
+            return flow_for(self.ctx, cur.key[0], cur.key[1])
+        return flow_for(self.ctx)
 
     def commit(self) -> None:
         if self.input_open():
@@ -1574,14 +1582,19 @@ class TuningScreen(Base):
 
     def on_mount(self) -> None:
         s = self.ctx.settings
+        if s.family == "nemochonk":
+            self.hints = "↑↓ choose   Enter next   Esc back   ? help"
         items = [Item(["Quick", "about 20 minutes", "checks the most likely gains"], key="quick"),
                  Item(["Thorough", "up to 2 hours", "tries more settings, measures each one several times"], key="thorough"),
                  Item(["Skip", "", "use the default settings (already good on most computers)"], key="skip")]
         # T5: a first setup starts on Skip (the default of s.tune): Quick is one key down and a person who presses Enter all the way does not wait 20 minutes
-        self.query_one(Menu).set_items(items, {"quick": 0, "thorough": 1, "skip": 2}.get(s.tune, 2))
+        mode = "quick" if s.family == "nemochonk" and self.ctx.retune and s.tune == "skip" else s.tune
+        self.query_one(Menu).set_items(items, {"quick": 0, "thorough": 1, "skip": 2}.get(mode, 2))
         self.paint()
 
     def refresh_body(self) -> None:
+        if self.ctx.settings.family == "nemochonk":
+            return
         on = self.ctx.settings.tune_allow_small
         # (S2: at 80 columns the "press a to change" half wrapped in the middle of its words; the key hint line under the screen says the same)
         tail = "   press a to change" if self.width() >= 90 else ""
@@ -1596,6 +1609,8 @@ class TuningScreen(Base):
                     "programs while it measures." + later, style=MUTE)
 
     def action_allow(self) -> None:
+        if self.ctx.settings.family == "nemochonk":
+            return
         self.ctx.settings.tune_allow_small = not self.ctx.settings.tune_allow_small
         self.paint()
 

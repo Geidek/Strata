@@ -99,7 +99,7 @@ def choices_from_config(cfg: dict[str, Any], *, use: str = "chat") -> dict[str, 
                 return args[i + 1]
         return None
 
-    ctx = val("--max-context")
+    ctx = val("--max-context") or val("--ctx")
     native = val("--native") or val("--model") or ""
     quant = (_QUANT.search(Path(native).name) or _QUANT.search(str(cfg.get("model_name") or "")))
     profile = cfg.get("ui_resource_profile")
@@ -110,12 +110,13 @@ def choices_from_config(cfg: dict[str, Any], *, use: str = "chat") -> dict[str, 
         "quant": quant.group(1).upper() if quant else None,
         "model_file": native,
         "context": int(ctx) if ctx and ctx.isdigit() else None,
-        "kv": val("--kv") or "int8",
+        "kv": val("--kv") or ("bf16" if cfg.get("family") == "nemochonk" else "int8"),
         "vision": bool(cfg.get("ui_vision_enabled")) or "--vision" in args,
         "goal": "room" if room else "speed",
         "reserve_mib": int(reserve) if isinstance(reserve, (int, float)) else 0,
         "use": use,
-        "family": "qwen36" if (val("--mtp") or "").isdigit() else "flash-next",
+        "family": ("nemochonk" if cfg.get("family") == "nemochonk" else
+                   "qwen36" if (val("--mtp") or "").isdigit() else "flash-next"),
     }
 
 
@@ -147,10 +148,17 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
                 "--resident-cpu-experts", "--mmap-experts")
     flags.update({flag: True for flag in switches if flag in args})
     configured = cfg.get("env") or {}
-    reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_DYNAMIC_RAM_RESERVE", *tune_knobs.CACHE_ENV)
+    reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_DYNAMIC_RAM_RESERVE", *tune_knobs.CACHE_ENV,
+                     "STRATA_SPLIT_COMMIT_ASYNC", "STRATA_COMMIT_SYNC", "NCX_CPU_ATOMIC_WAIT",
+                     "NCX_PEER_OVERLAP", "NCX_POOL_OVERLAP", "NCX_PP_X16")
     env = {key: str(configured[key]) if key in configured else os.environ[key]
            for key in reserve_names if key in configured or key in os.environ}
     policy = {"args": flags, "env": env}
+    if cfg.get("family") == "nemochonk":
+        policy["experts"] = {key: cfg.get(key) for key in ("gpu", "gpu_order", "gpu_roles", "model_name")}
+        policy["experts"]["args"] = {k: v for k, v in zip(args, args[1:]) if k in
+                                     ("--model", "--ctx", "--vision", "--vision-mode", "--ram-gib",
+                                      "--vram-gib", "--vram-gib1", "--peer-device", "--cpu-experts", "--dmtp5")}
     if "--expert-profile" in args:
         # A Qwen4 trunk can be shared by different GGUF quantizations and GPU layouts.
         policy["experts"] = {key: cfg.get(key) for key in ("gpu", "gpu_order", "gpu_roles", "layer_split", "model_name")}
@@ -188,7 +196,7 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
     files = [a for a in args if a.lower().endswith(".gguf")]
     native = None
     for i, a in enumerate(args):
-        if a == "--native" and i + 1 < len(args):
+        if (a == "--native" or a == "--model" and cfg.get("family") == "nemochonk") and i + 1 < len(args):
             native = args[i + 1]
     first = native or (files[0] if files else None)
     engine_path = exe
@@ -235,7 +243,8 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
         soft.append("the engine build changed")
     tuned_env = (preset.get("settings") or {}).get("env") or {}
     old_policy, new_policy = old.get("memory_policy") or {}, now.get("memory_policy") or {}
-    if (any(k in tuned_env for k in tune_knobs.CACHE_ENV) and old_policy != new_policy
+    guarded = (*tune_knobs.CACHE_ENV, "STRATA_SPLIT_COMMIT_ASYNC", "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP", "NCX_PP_X16")
+    if (any(k in tuned_env for k in guarded) and old_policy != new_policy
             or "experts" in old_policy and old_policy.get("experts") != new_policy.get("experts")):
         hard.append("the expert cache or GPU layout changed")
     elif "memory_policy" in now and old.get("memory_policy") != now["memory_policy"]:

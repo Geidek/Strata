@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from strata_cli.launch import access, harness, params, settings as S, store
@@ -472,6 +473,49 @@ class RunConfig(unittest.TestCase):
         self.assertEqual(tune_words({"outcome": "base_failed", "message": "Not tuned: no memory"})[0], "failed")
         self.assertEqual(tune_words(None)[0], "failed")
         self.assertEqual(tune_words({"outcome": "cancelled"})[0], "stopped")
+
+
+class NemoChonkTuning(unittest.TestCase):
+    def test_tuning_requires_the_selected_ncx_binary_and_the_native_pack(self):
+        import strata_control
+        from strata_control import engine_component as ec, nemochonk_family as nf
+
+        runner = Runner(S.LaunchSettings(family="nemochonk", model="Compact"))
+        runner.config_path = Path("launch-nano.json")
+        cfg = {"exe": "component:strata-nemochonk", "args": ["--model", nf.build_file("Compact")]}
+        supported = mock.Mock(return_value=True)
+        with mock.patch("strata_cli.launch.runner.WINDOWS", True), \
+                mock.patch("strata_cli.launch.runner.read_config", return_value=cfg), \
+                mock.patch.object(ec, "expand", return_value="selected-ncx.exe") as expand, \
+                mock.patch.object(strata_control, "tune_ncx", SimpleNamespace(supported=supported), create=True):
+            self.assertTrue(runner.tuning_applies())
+            expand.assert_called_once_with(cfg["exe"], cfg, root=None, full=False)
+            supported.assert_called_once_with("selected-ncx.exe")
+            supported.return_value = False
+            self.assertFalse(runner.tuning_applies())
+            supported.return_value = True
+            cfg["backend"] = "hip"
+            self.assertFalse(runner.tuning_applies())
+            cfg["backend"] = "cuda"
+            cfg["args"] = ["--model", "custom.gguf"]
+            self.assertFalse(runner.tuning_applies())
+            self.assertEqual(expand.call_count, 2)
+
+    def test_retune_uses_the_existing_profile_and_only_exact_candidates(self):
+        with Home():
+            runner = Runner(S.LaunchSettings(family="nemochonk", model="Compact", name="Nano",
+                                              tune="skip", tune_allow_small=True), catalog=catalog(HW_12), retune=True)
+            proc = mock.Mock(returncode=0)
+            proc.poll.return_value = 0
+            proc.stdout.readlines.return_value = []
+            with mock.patch.object(runner, "tuning_applies", return_value=True), \
+                    mock.patch.object(runner, "stop_own_server_for_tuning") as stop, \
+                    mock.patch.object(runner, "_spawn", return_value=proc) as spawn:
+                runner.tune()
+            stop.assert_called_once()
+            argv = spawn.call_args.args[0]
+            self.assertEqual(argv[2:7], ["tune", "auto", runner.profile, "--mode", "quick"])
+            self.assertNotIn("--allow-small-differences", argv)
 
 
 class SetupArgs(unittest.TestCase):

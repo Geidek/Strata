@@ -512,6 +512,16 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
+def nemochonk_tuning_target(computer, model: str | None, model_path: str | None = None) -> bool:
+    """Whether the choices target a Windows CUDA Nano pack before the engine is selected."""
+    from strata_control import nemochonk_family
+    if sys.platform != "win32" or computer.engine_vendor != "nvidia" or not computer.usable_gpus:
+        return False
+    if model_path and Path(model_path).suffix.lower() in (".strata", ".gguf", ".safetensors"):
+        return nemochonk_family.build_of_file(model_path) is not None
+    return model is None or model in nemochonk_family.BUILDS
+
+
 def nemochonk_mtp_choice(s: LaunchSettings) -> str | None:
     """Effective DMTP-5 choice for NemoChonk (PR #10370): explicit --mtp on|off wins, else --drafting mtp|on (Docker DRAFTING=mtp) -> 'on' and --drafting off -> 'off'."""
     if s.mtp in ("on", "off"):
