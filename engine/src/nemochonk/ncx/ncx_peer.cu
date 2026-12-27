@@ -292,7 +292,8 @@ PeerExperts::~PeerExperts() {
     if (timing_) for (int s = 0; s < n_moe_; ++s)
         for (int i = 0; i < 2; ++i) if (tev1_[i][s]) cudaEventDestroy(tev1_[i][s]);
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
-    cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
+    if (xs1_.a != xs1_.h) cudaFree(xs1_.a);
+    cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.y);
     cudaFree(xs1_.aq); cudaFree(xs1_.as);
     cudaEventDestroy(ev_out_);
     cudaStreamDestroy(s1_);
@@ -339,14 +340,19 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaMemcpy(d_e8p1_, pack.e8p, 2048, cudaMemcpyHostToDevice));
     PCK(cudaMalloc(&d_ids1_, sz_ids_));
     PCK(cudaMalloc(&d_lat1_, sz_lat_));
-    PCK(cudaMalloc(&xs1_.zp, (size_t)tmax * 768 * 4));
-    PCK(cudaMalloc(&xs1_.zh, (size_t)tmax * 768 * 4));
-    PCK(cudaMalloc(&xs1_.h, (size_t)tmax * 10 * 4096 * 4));
-    PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));
+    // Keep a full landing buffer. Only the expert intermediates are reused
+    // between adjacent token ranges on the same CUDA stream.
+    if (!pool || p2p_ || tile_rows_ <= 0 || tile_rows_ > tmax) tile_rows_ = tmax;
+    PCK(cudaMalloc(&xs1_.zp, (size_t)tile_rows_ * 768 * 4));
+    PCK(cudaMalloc(&xs1_.zh, (size_t)tile_rows_ * 768 * 4));
+    PCK(cudaMalloc(&xs1_.h, (size_t)tile_rows_ * 10 * 4096 * 4));
+    // Native Pascal DP4A fuses activation or stages it in aq. Match
+    // the primary card's h/a alias for this specific path only.
+    if (tile_rows_ < tmax) xs1_.a = xs1_.h;
+    else PCK(cudaMalloc(&xs1_.a, (size_t)tile_rows_ * 10 * 4096 * 4));
     PCK(cudaMalloc(&xs1_.y, sz_y_));
-    (void)pool;
-    PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
-    PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
+    PCK(cudaMalloc(&xs1_.aq, (size_t)tile_rows_ * 10 * 8192));
+    PCK(cudaMalloc(&xs1_.as, (size_t)tile_rows_ * 10 * 32 * 4));
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
@@ -578,8 +584,24 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
     launch_expert_prep(d_lat1_, T, xs1_, s1_);
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
-      set_expert_rows(T);
-      launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, row_ids, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+      if (T <= tile_rows_) {
+          set_expert_rows(T);
+          launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, row_ids, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+      } else {
+          // Balance the tail so a 1025-row prompt cannot end up with a
+          // one-row decode kernel. The output remains in original pair order.
+          const int count = (T + tile_rows_ - 1) / tile_rows_;
+          for (int i = 0; i < count; ++i) {
+              const int first = i * T / count, rows = (i + 1) * T / count - first;
+              ExpertScratch part = xs1_;
+              part.y += (size_t)first * 10 * 768;
+              launch_expert_prep(d_lat1_ + (size_t)first * 768, rows, part, s1_);
+              set_expert_rows(rows);
+              launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, row_ids + (size_t)first * 10,
+                                  nullptr, rows * 10, 10, clamp, d_e8p1_, part, s1_);
+          }
+          set_expert_rows(T);
+      }
       g_probe = pr_; }
     if (timing_) cudaEventRecord(tev1_[1][slot], s1_);
     if (p2p_) {

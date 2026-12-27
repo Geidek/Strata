@@ -145,6 +145,8 @@ def parse_facts(text: str) -> dict[str, Any]:
         chunk = re.search(r"\[ncx\] arch [^\r\n]*\btmax (\d+)\b", low)
         if chunk and "clamping prefill chunk" not in low and "auto-selected" not in low:
             facts["ncx_tmax"] = int(chunk[1])
+        if "[ncx] staged peer workspace: transport 4096, tile 1024, borrow 4096" in low:
+            facts["ncx_workspace"] = True
         # Confirm actual allocation after CUDA backoff, not just the requested budget.
         tiers = re.search(r"pinned ram (\d+\.\d+) gib \+ pageable ram (\d+\.\d+) gib", low)
         if tiers:

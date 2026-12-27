@@ -1085,6 +1085,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        // Include restoring the expert slots in time to first token, even
+        // when there is no decode step or the request was cancelled.
+        if (e.peer_borrow && e.peer && e.pp_on) {
+            e.pp_end();
+            CK(cudaStreamSynchronize(e.st));
+        }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();

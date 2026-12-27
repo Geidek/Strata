@@ -369,6 +369,8 @@ def auto(a: argparse.Namespace) -> int:
                 if (opts.mode == "thorough" and opts.allow_placement and ctx.gpu_count == 2
                         and tune_ncx.has_switches(exe, tune_ncx.TMAX)):
                     ctx.capabilities |= {"ncx_batch"}
+                    if tune_ncx.has_switches(exe, tune_ncx.WORKSPACE):
+                        ctx.capabilities |= {"ncx_workspace"}
                 if opts.mode == "thorough" and tune_ncx.has_switches(exe, tune_ncx.EARLY, tune_ncx.PACKET, tune_ncx.HISTORY):
                     ctx.capabilities |= {"ncx_peer_trials"}
         if tune_ncx.has_switches(exe, tune_ncx.CPU_FIRST):
