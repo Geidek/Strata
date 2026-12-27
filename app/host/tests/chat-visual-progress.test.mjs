@@ -20,7 +20,8 @@ async function loadTs(relPath) {
 
 globalThis.window ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {} };
-globalThis.navigator ??= { language: 'en' };
+globalThis.navigator ??= {};
+Object.defineProperty(globalThis.navigator, 'language', { configurable: true, value: 'en' });
 
 test('AGENT_PROMPT discourages single-tool filler narration and promotes todo_write stages within length cap', () => {
   assert.ok(AGENT_PROMPT.length < 1600, `AGENT_PROMPT must stay <1600 chars, got ${AGENT_PROMPT.length}`);
