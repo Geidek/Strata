@@ -163,6 +163,14 @@ experts' descriptors. The CPU rows and GPU rows still meet at the same combine.
 The trial must run a layer that has both kinds of work. Explicit settings take
 precedence. Without a winner the original execution order stays in effect.
 
+On the same setup, Quick and Thorough can test a different scheduling choice,
+`NCX_PEER_ROUTER=1`, with CPU wakeup and GPU overlap. The helper starts as
+soon as routing finishes. The primary queues the mixer and shared expert
+before the CPU waits for the selected expert IDs and input row. This can
+reduce idle time on the primary, but CPU misses start later. The tuner scores
+the complete decode only when the engine reports using this path. Prefill,
+expert selection and the order of the final sum are unchanged.
+
 For a single activation, the AVX2 workers process each group of eight E8P
 or S3_K vectors with fixed offsets. That lets the Windows compiler keep the
 two partial sums in registers. The floating-point activation format and the

@@ -34,6 +34,7 @@ from strata_control.tune_session import RequestSet, RunResult, Session, StartFai
 
 _FIRST_USE_MARKERS = {
     "STRATA_PASCAL_GU128": "strata: Pascal DP4A gate/up with 128 threads on CUDA",
+    "NCX_PEER_ROUTER": "[ncx] staged router wait after mixer and shared expert",
     "NCX_PEER_CPU_FIRST": "[ncx] CPU misses submitted before resident peer-pool uploads",
     "STRATA_SPLIT_BOUNCE": "strata serve: staged pageable split uploads in unused exchange buffers",
 }

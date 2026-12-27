@@ -841,6 +841,8 @@ struct Engine {
     const bool ht_on = std::getenv("NCX_HT") != nullptr;
     const bool peer_cpu_first = std::getenv("NCX_PEER_CPU_FIRST") && std::strcmp(std::getenv("NCX_PEER_CPU_FIRST"), "1") == 0;
     bool logged_cpu_first = false;
+    const bool peer_router = std::getenv("NCX_PEER_ROUTER") && std::strcmp(std::getenv("NCX_PEER_ROUTER"), "1") == 0;
+    bool logged_peer_router = false;
     double peer_router_s = 0, peer_cpu_s = 0;
     int peer_layers = 0, peer_cpu_joins = 0;
     std::vector<uint8_t> peer_own1;
@@ -5186,6 +5188,9 @@ void Engine::forward(const int* ids, int T) {
     // windows, direct transfers and debug captures on their original schedules.
     const bool staged_decode = peer_overlap && T == 1 && peer_pool && peer && !peer->p2p() && !tier.full &&
                                pool_overlap && cpool && cpu_experts_on && !prof && taps_dir.empty() && !tap_cb && !sub_cb;
+    // After dispatch the staged row has a dedicated producer event. Queue the
+    // independent mixer and shared branch before the host waits on that event.
+    const bool defer_router = staged_decode && peer_router && arch.cls == ncx::ArchClass::PASCAL && dbgp == 0;
     auto run_layer = [&](Layer& l) {
         hts(0);
         sh_early_done = false;
@@ -5315,8 +5320,9 @@ void Engine::forward(const int* ids, int T) {
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
-                if (!tier.full) run_moe_pool(l, T, 0, staged_decode);
-                else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                if (!tier.full) {
+                    if (!defer_router) run_moe_pool(l, T, 0, staged_decode);
+                } else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
             } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1)) {
@@ -5409,6 +5415,13 @@ void Engine::forward(const int* ids, int T) {
             if (peer) {
                 // The mixer and shared expert are independent of routed CPU rows.
                 // Collect them before the sole peer combine, still on this layer.
+                if (defer_router) {
+                    run_moe_pool(l, T, 0, true);
+                    if (!logged_peer_router) {
+                        std::fprintf(stderr, "[ncx] staged router wait after mixer and shared expert\n");
+                        logged_peer_router = true;
+                    }
+                }
                 if (staged_decode) finish_cpu_experts(T);
                 if (ht_on && peer_pool && T == 1 && ++peer_layers == 28 * 16) {
                     std::fprintf(stderr, "[ht] peer pool: overlap=%d layers=%d cpu_joins=%d router_wait_us/layer=%.1f cpu_wait_us/layer=%.1f\n",
