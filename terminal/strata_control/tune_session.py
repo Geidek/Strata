@@ -129,6 +129,15 @@ def parse_facts(text: str) -> dict[str, Any]:
         facts["ncx_cpu"] = bool(re.search(r"\[ncx\] cpu experts: [1-9]\d* threads?\b", low))
         facts["ncx_staged_pool"] = "[ncx] experts: peer-pool (host-staged)" in low
         facts["ncx_pascal"] = "-> class pascal," in low
+    # Confirm the live boundary separately from the requested one. The auto
+    # estimate precedes the final allocation and may have been revised.
+    cuts = re.findall(r"strata serve: layer split: layers 0-(\d+) \(cuda0\), (\d+)-39 \(cuda1\), one hand-off per window", low)
+    if cuts and int(cuts[-1][0]) + 1 == int(cuts[-1][1]):
+        facts["qwen_cut"] = int(cuts[-1][1])
+        if "layer split across 2 gpus: cuda0, then cuda1 (split auto)" in low and "compute capability 6.1" in low:
+            costs = dict(re.findall(r"layer split auto: cuda([01]) [^\r\n]*?-> (\d+(?:\.\d+)?) ms per layer", low))
+            if len(costs) == 2 and min(map(float, costs.values())) > 0:
+                facts["qwen_ms_per_layer"] = [float(costs[str(i)]) for i in range(2)]
     # Qwen4 replaces the plain --spec with the draft layer's settings at
     # launch. Read only the numeric values, never retain a command line.
     starts = re.findall(r"engine started: ([^\r\n]+)", low)

@@ -375,6 +375,10 @@ class Tuner:
         point_time = 0.0
         try:
             with self.session.engine(args, env, pre_start=pre_start) as eng:
+                if "--layer-split" in args and "--layer-split" not in self.base_args:
+                    requested = args[args.index("--layer-split") + 1]
+                    if str(eng.facts.get("qwen_cut")) != str(requested):
+                        raise StartFailed("UNSUPPORTED", "the requested Qwen4 layer split was not active")
                 res = eng.measure(spec)
                 if points is not None and res.status == "PASS":
                     start_points = self.clock()
@@ -569,7 +573,7 @@ class Tuner:
                 if metric(res, o.use):
                     self.speeds.append({"label": p.arm.label, "tok_s": round(float(metric(res, o.use)), 1)})
                 over = self._memory_overrun(res, base1)
-                if any(k in p.env for k in tune_knobs.CACHE_ENV):
+                if "--layer-split" in p.args or any(k in p.env for k in tune_knobs.CACHE_ENV):
                     if res.min_avail_mib is None or res.min_avail_mib < o.min_free_ram_mib:
                         over = "could not verify enough free RAM for the expert cache"
                     elif not res.pp_tok_s or (spec.long_tokens and not res.pp_long_tok_s):
