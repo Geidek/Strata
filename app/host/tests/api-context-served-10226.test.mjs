@@ -151,9 +151,10 @@ async function startHost(t) {
   let log = '';
   child.stdout.on('data', d => { log += d; }); child.stderr.on('data', d => { log += d; });
   t.after(async () => {
-    if (child.exitCode === null) {
-      if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-      else child.kill('SIGTERM');
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      const killedTree = process.platform === 'win32' &&
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }).status === 0;
+      if (!killedTree) child.kill('SIGTERM');
       await new Promise(r => child.once('exit', r));
     }
     try { rmSync(home, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ }
