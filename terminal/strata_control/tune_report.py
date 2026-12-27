@@ -71,7 +71,12 @@ def build(result: dict[str, Any], preset_name: str | None = None) -> str:
         lines.append(f"Your settings: answers at {decode} tok/s" + (f", prompts read at {prompt} tok/s" if prompt else "") + ("" if loaded else _runs_text(noise.get("base_runs"))))
         if loaded:
             lines.append(f"With {result['concurrency']} requests at once: {_rate(base.get('load_tok_s'))} tok/s in all" + _runs_text(noise.get("base_runs")))
-        if noise.get("threshold_pct") is not None:
+        lead = noise.get("ncx_clear_lead")
+        if lead:
+            lines.append(f"The slowest run with the new scheduler ({lead['slowest_tok_s']:.1f} tok/s) beat the fastest run "
+                         f"with the current settings ({lead['fastest_base_tok_s']:.1f} tok/s) by {lead['min_gain_pct']:.1f}%. "
+                         f"This comparison required at least {lead['required_pct']:.1f}%.")
+        elif noise.get("threshold_pct") is not None:
             lines.append(f"To count, a setting had to be at least +{float(noise['threshold_pct']):.1f}% faster; identical runs on this PC differed by "
                          f"{float(noise.get('aa_gap') or 0.0) * 100:.1f}%.")
         if noise.get("recovered"):
