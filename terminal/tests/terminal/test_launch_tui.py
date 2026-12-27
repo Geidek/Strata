@@ -650,6 +650,21 @@ class PicturesParallelTuning(Base):
             self.assertIn("Fit to my graphics card (3)", text_of(app))
         self.run_app(case, ctx=make_ctx(HW_24))
 
+    def test_nano_thorough_placement_toggle(self):
+        from strata_cli.launch.screens import TuningScreen
+
+        async def case(app, pilot, ctx):
+            ctx.settings = S.LaunchSettings(family="nemochonk", model="Compact", tune="thorough", tune_allow_small=True)
+            app.show(TuningScreen())
+            await pilot.pause(0.2)
+            self.assertIn("[ ] Thorough only", text_of(app))
+            await press(pilot, "a")
+            self.assertIn("[x] Thorough only", text_of(app))
+            self.assertTrue(ctx.settings.allow_tuning_changes)
+            await press(pilot, "a")
+            self.assertFalse(ctx.settings.allow_tuning_changes)
+        self.run_app(case)
+
     def test_tuning_choices_and_the_answer_changing_tick(self):
         async def case(app, pilot, ctx):
             await press(pilot, *self.reach_pictures(), "enter", "enter")

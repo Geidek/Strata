@@ -194,6 +194,12 @@ Three optional experiments extend the staged Pascal pool in the Windows CUDA for
   queuing the mixer, before queuing the shared expert. Each layer still
   combines all selected experts in the original order.
 
+For an existing Nano preset, use `strata launch --preset "Your Nano preset" --retune --tune thorough`.
+Press A in the tuning menu or add `--tune-allow-small` to allow changes
+to expert placement for this search. Answers can differ. The permission
+is specific to this launch. A winning preset can still be saved and reused.
+Quick keeps the existing placement.
+
 Thorough can compare the packet and earlier CPU submission separately
 when the staged scheduler is available. To also compare learned placement,
 record a normal session first, unset `NCX_PEER_HISTORY`, and allow small

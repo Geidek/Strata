@@ -215,6 +215,15 @@ class LaunchSettings:
     tuned_at: str | None = None
     last_used: str | None = None
     created: str | None = None
+    # Nano previously ignored the shared checkbox, including in old profiles.
+    # Require a fresh choice on this launch before comparing expert placement.
+    nano_placement: bool = field(default=False, repr=False, compare=False)
+
+    @property
+    def allow_tuning_changes(self) -> bool:
+        if self.family == "nemochonk":
+            return self.tune == "thorough" and self.nano_placement
+        return self.tune_allow_small
 
     @property
     def is_tuned(self) -> bool:
@@ -224,13 +233,14 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        d.pop("nano_placement")
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "LaunchSettings":
-        known = {f.name for f in fields(cls)}
+        known = {f.name for f in fields(cls)} - {"nano_placement"}
         clean = {k: v for k, v in (data or {}).items() if k in known}
         if isinstance(clean.get("extra"), dict):
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
@@ -1034,7 +1044,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         if s.expert_skip:
             parts.append(f"--expert-skip {s.expert_skip}")
         parts.append(f"--tune {s.tune}")
-        if s.tune_allow_small:
+        if s.allow_tuning_changes:
             parts.append("--tune-allow-small")
         parts.append(f"--listen {s.listen}" if s.access == "address" and s.listen else f"--access {s.access}")
         parts.append(f"--port {s.port}")
