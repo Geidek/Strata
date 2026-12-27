@@ -148,6 +148,31 @@ inline bool meminfo_free_and_droppable(const std::string& meminfo_text, uint64_t
 inline constexpr uint64_t kGiB = 1073741824ull;
 inline constexpr uint64_t kRamKeepMax = 1024ull * kGiB;   // a typo cannot ask for more than any PC has
 
+/// Explicit reserves always win. The launcher's automatic arena floor still applies to the arena itself.
+inline bool dynamic_reserve_requested(const char* setting, const char* fixed, bool keep_by_flag,
+                                      const char* keep = nullptr, const char* automatic_keep = nullptr) {
+    if (!setting || setting[0] != '1' || setting[1] != '\0' || fixed || keep_by_flag) return false;
+    return !keep || (automatic_keep && std::string(keep) == automatic_keep);
+}
+
+/// With dynamic resident sizing opted in, lower the default 8 GiB headroom only when the non-GPU expert complement
+/// can fit with at least 4 GiB left.  Account for the prompt's loan copies and keep a 256 MiB measurement margin.
+/// If the full complement is unreachable, keep the current setting; if only the loan copies are short, use the 4 GiB floor.
+/// Subtractions are guarded so unknown or saturated measurements cannot wrap.
+inline uint64_t dynamic_resident_headroom(uint64_t current, uint64_t available, uint64_t complement, uint64_t lend) {
+    constexpr uint64_t floor = 4ull * kGiB;
+    constexpr uint64_t ceiling = 8ull * kGiB;
+    constexpr uint64_t margin = kGiB / 4;
+    if (current != ceiling || complement == 0 || available < complement) return current;
+
+    uint64_t room = available - complement;
+    if (room < floor || room - floor < margin) return current;
+    room -= margin;
+    if (room - floor < lend) return floor;
+    room -= lend;
+    return room < ceiling ? room : ceiling;
+}
+
 inline uint64_t ram_keep_from_gib(double gib) {
     if (!(gib > 0.0)) return 0;
     if (gib >= (double) (kRamKeepMax / kGiB)) return kRamKeepMax;

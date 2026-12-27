@@ -75,6 +75,23 @@ file that holds `per_layer_token_embd.weight`), not shard 1.
 
 The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
 
+### Optional RAM reserve on Windows
+
+With the Qwen4 CUDA build and launcher from this fork, add `--set STRATA_DYNAMIC_RAM_RESERVE=1` to a
+`strata launch` command for a single GPU and a GGUF model. This affects the automatic RAM copy when the full
+expert arena does not fit. The arena check and the conversation cache retain their usual reserves.
+
+After GPU placement, the engine checks the smaller of available physical RAM and Windows commit capacity.
+It lowers the default 8 GiB reserve only if **all experts outside the GPU** fit with 4 GiB left plus a 256 MiB
+margin. It then allows room for copies of experts displaced during prompt processing, keeping the largest
+reserve between 4 and 8 GiB that fits them. If only some copies fit, it keeps 4 GiB. If the non-GPU experts
+cannot all fit, the normal 8 GiB rule stays in force. The startup log reports the decision once.
+
+A fixed `STRATA_RESIDENT_HEADROOM_GIB` (including 8), a manual `STRATA_RAM_KEEP_GIB` or `--ram-keep-gib`,
+an explicit memory limit or a manual resident budget takes precedence. To try the automatic policy on a
+preset with a fixed resident reserve, also pass `--set STRATA_RESIDENT_HEADROOM_GIB=off` and make sure
+the shell does not supply that variable. Leave the dynamic switch unset to keep the original behaviour.
+
 ## 4. Measured
 
 3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.
