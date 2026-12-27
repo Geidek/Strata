@@ -362,17 +362,19 @@ struct NcxCpuExpertPool::Impl {
     // is set (release) only after the batch fields are written and is CLOSED (negative) between batches. A worker
     // reads the batch fields only while it holds a claimed, unfinished item, so the caller cannot be rewriting them.
     void work() {
+        int completed = 0;
         for (;;) {
             const int64_t v = ctr.fetch_sub(1, std::memory_order_acq_rel);
-            if (v <= 0) return;
-            // The caller can reuse batch fields as soon as the last item is published.
+            if (v <= 0) break;
+            do_item(total_items - (int)v);  // claim order = item order (phase-1 items first)
+            ++completed;
+        }
+        // W2 waits on p1_left, not done. Publish once per participating worker.
+        // Our unpublished items keep this batch alive until the release below.
+        if (completed) {
             const int items = total_items;
-            do_item(items - (int)v);  // claim order = item order (phase-1 items first)
-            if (notify_wait) {
-                if (done.fetch_add(1, std::memory_order_release) + 1 == items) done.notify_one();
-            } else {
-                done.fetch_add(1, std::memory_order_release);
-            }
+            if (done.fetch_add(completed, std::memory_order_release) + completed == items && notify_wait)
+                done.notify_one();
         }
     }
 
@@ -522,7 +524,9 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.jobs = jobs;
     I.n = n;
     I.x1.resize((size_t)n);
-    I.a_buf.resize((size_t)n * W1_ROWS);
+    // Keep scratch at its high-water mark. W1 writes every active row before
+    // W2 reads it, and each transformed input is copied in full below.
+    if (I.a_buf.size() < (size_t)n * W1_ROWS) I.a_buf.resize((size_t)n * W1_ROWS);
     if (I.p1_cap < nu) {
         I.p1_left.reset(new std::atomic<int>[(size_t)nu]);
         I.p1_cap = nu;
@@ -530,7 +534,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     for (int u = 0; u < nu; ++u) I.p1_left[u].store(I.i1, std::memory_order_relaxed);
     size_t need_zh = 0;
     for (int j = 0; j < n; ++j) if ((jobs[j].flags & 1) && !jobs[j].zh) ++need_zh;
-    I.zh_buf.resize(need_zh * W1_COLS);
+    if (I.zh_buf.size() < need_zh * W1_COLS) I.zh_buf.resize(need_zh * W1_COLS);
     size_t zi = 0;
     // whole-unit layout: H z is computed by the worker that runs the unit (keeps this serial setup short)
     const bool lazy_zh = I.whole && !I.use_q;
