@@ -96087,6 +96087,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPLIT_SLOT_LIMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12526,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:57"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Cap measured Qwen4 expert slots per GPU for one specific layer split on automatic sizing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPLIT_SMALL_MAX",
    "backends": [
     "cuda-hip",
