@@ -660,8 +660,7 @@ class PicturesParallelTuning(Base):
             self.assertIn("up to 2 hours", t)
             self.assertIn("Skip", t)
             self.assertIn("[ ] Allow settings that change answers very slightly", t)
-            line = next(l for l in t.splitlines() if "›" in l)
-            self.assertIn("Skip", line)                               # T5: a first setup starts on Skip, so Enter all the way does not wait 20 minutes
+            self.assertEqual(app.screen.menu().current.key, "skip")  # T5: Skip is active regardless of the console's cursor glyph
             self.assertIn("strata launch --tune quick", flat(app))          # and says how to tune later
             await press(pilot, "a")
             self.assertIn("[x] Allow settings", text_of(app))
