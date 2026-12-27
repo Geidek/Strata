@@ -58,8 +58,9 @@ class NanoTuning(TestCase):
         self.assertEqual((facts["qwen_spec"], facts["qwen_min_p"]), (3, 0.5))
         self.assertNotIn("qwen_spec", parse_facts(log + "\nengine started: strata.exe --serve --spec 2"))
 
-    def _run_ncx_tune(self, *, overlap_decode=(18.5, 18.9), wait_decode=(16.1, 16.4),
-                      overlap_pp=(112.9, 104.5), wait_pp=(108.4, 109.8), fixed_env=None):
+    def _run_ncx_tune(self, *, base_decode=(15.9, 12.7, 14.3, 12.7),
+                      base_pp=(104.7, 99.7, 105.8, 108.3), overlap_decode=(18.5, 18.9),
+                      wait_decode=(16.1, 16.4), overlap_pp=(112.9, 104.5), wait_pp=(108.4, 109.8), fixed_env=None):
         from tests.tuning.stub_session import FakeClock, StubSession
 
         ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(), system={"gpus": []})
@@ -68,7 +69,7 @@ class NanoTuning(TestCase):
         ctx.fixed_env.update(fixed_env or {})
         clock = FakeClock()
         samples = {
-            "base": ([15.9, 12.7, 14.3, 12.7], [104.7, 99.7, 105.8, 108.3]),
+            "base": (list(base_decode), list(base_pp)),
             "overlap": (list(overlap_decode), list(overlap_pp)),
             "wait": (list(wait_decode), list(wait_pp)),
         }
@@ -131,6 +132,23 @@ class NanoTuning(TestCase):
                 _session, result = self._run_ncx_tune(fixed_env=fixed_env, overlap_decode=decode, overlap_pp=pp)
                 self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
                 self.assertFalse(any(arm["won"] for arm in result.arms))
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_clear_paired_lead_is_not_rejected_by_a_slow_unpaired_final_base(self):
+        _session, result = self._run_ncx_tune(base_decode=(16.0, 16.1, 12.7), overlap_decode=(18.7, 19.3))
+        self.assertEqual(result.outcome, "improved", result.notes)
+        self.assertEqual(result.settings["env"], {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1"})
+        self.assertEqual(result.noise["base_runs"], [16.0, 16.1, 12.7])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_final_reference_drift_and_unstable_pairs_remain_inconclusive(self):
+        for label, bases in (("high final", (13.0, 13.1, 16.0)),
+                             ("unstable pairs", (16.0, 14.0, 12.7))):
+            with self.subTest(case=label):
+                _session, result = self._run_ncx_tune(base_decode=bases, overlap_decode=(18.7, 19.3))
+                self.assertEqual(result.outcome, "inconclusive", result.notes)
+                self.assertEqual(result.reason_code, "drift")
+                self.assertEqual(result.settings, {"args": {}, "env": {}, "per_request": {}})
 
     def _pageable_vision_ctx(self, free_margin_mib=417):
         ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(), system={"gpus": []})

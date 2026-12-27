@@ -168,7 +168,10 @@ If reference speeds fluctuate, Quick can still identify a clear scheduling gain.
 The slowest of at least two stable candidate runs must beat the fastest reference,
 including the final check, by at least 5%, twice the candidate spread, or the
 requested margin, whichever is largest. The candidate spread must be at most 4%.
-The prompt and drift checks still apply.
+The prompt check still applies. A slower final reference alone does not veto this
+lead when the paired references agree within 4% and the gain covers twice their
+initial gap. A faster final reference or unstable paired references still trigger
+the regular drift check.
 
 ## Verification & Quality Gates
 
