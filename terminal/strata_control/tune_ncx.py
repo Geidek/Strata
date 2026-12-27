@@ -23,6 +23,14 @@ def supported(exe) -> bool:
     return sys.platform == "win32" and has_switches(exe, WAIT, OVERLAP)
 
 
+def scheduler_only(settings: dict) -> bool:
+    """Never replay Flash-Next flags or per-request changes on NCX."""
+    env = settings.get("env") or {}
+    return (not settings.get("args") and not settings.get("per_request")
+            and isinstance(env, dict)
+            and all(k in (WAIT, OVERLAP, "NCX_PP_X16") and v in ("0", "1") for k, v in env.items()))
+
+
 def arms(ctx, mode):
     from strata_control.tune_knobs import Arm
     if (ctx.family != "nemochonk" or ctx.backend != "cuda" or sys.platform != "win32"

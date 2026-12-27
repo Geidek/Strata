@@ -3422,16 +3422,11 @@ class Runner:
                 return S.nemochonk_tuning_target(self.catalog.computer(), self.s.model, self.s.model_path)
             if not WINDOWS:
                 return False
-            from serve.nemochonk_kind import model_path
-            from strata_control import engine_component as ec, nemochonk_family, tune_ncx
+            from serve.nemochonk_kind import tuning_supported
             try:
-                cfg = read_config(self.config_path)
-                if str(cfg.get("backend") or "cuda").lower() != "cuda" or not nemochonk_family.build_of_file(model_path(cfg)):
-                    return False
                 root = Path(self.components_dir) if self.components_dir else None
-                exe = ec.expand(cfg["exe"], cfg, root=root, full=False)
-                return tune_ncx.supported(exe)
-            except (OSError, ValueError, TypeError, KeyError, ec.EngineMissing):
+                return tuning_supported(read_config(self.config_path), root=root)
+            except (OSError, ValueError, TypeError, KeyError):
                 return False
         if self.is_qwen4():
             from strata_control import qwen4_family

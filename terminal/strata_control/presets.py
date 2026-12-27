@@ -563,6 +563,11 @@ def overlay(cfg: dict[str, Any], *, now: dict[str, Any] | None = None, use: str 
             info["why_not"] = "not applied: " + "; ".join(stale["reasons"])
             return cfg, info
         s = preset.get("settings") or {}
+        if choices.get("family") == "nemochonk":
+            from strata_control import tune_ncx
+            if not tune_ncx.scheduler_only(s):
+                info["why_not"] = "not applied: the preset contains unsupported NemoChonk settings"
+                return cfg, info
         ctx = tune_knobs.Context(context_tokens=choices.get("context") or 32768, family=choices.get("family") or "flash-next")
         problems, outside = tune_knobs.check_setting_parts(s.get("args") or {}, s.get("env") or {}, ctx)
         if problems:
