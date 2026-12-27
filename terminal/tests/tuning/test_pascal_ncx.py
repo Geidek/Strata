@@ -180,6 +180,89 @@ class NanoTuning(TestCase):
         self.assertTrue(tune_ncx.staged_policy_matches(facts, {tune_ncx.PROMO: "1"}))
         self.assertFalse(tune_ncx.staged_policy_matches(facts, {tune_ncx.ITEMS: "4"}))
 
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_prefill_blocks_need_consent_default_workspace_and_real_dispatch(self):
+        ctx = self._worker_ctx()
+        ctx.capabilities |= {"ncx_router", "ncx_staging", "ncx_batch"}
+        ctx.facts = parse_facts(LOG.replace("table: GTX", "table: GTX, tmax 1024, experts int8"))
+
+        def sizes(mode="thorough"):
+            return {p.env[tune_ncx.TMAX]: p for p in tune_knobs.plan_arms(ctx, mode=mode)[0]
+                    if tune_ncx.TMAX in p.env}
+
+        self.assertFalse(sizes())
+        ctx.allow_placement = True
+        self.assertFalse(sizes("quick"))
+        trials = sizes()
+        self.assertEqual(set(trials), {"1536", "2048", "4096"})
+        for size, trial in trials.items():
+            self.assertEqual((trial.arm.answer, trial.arm.metric), ("placement", "decode"))
+            self.assertEqual(trial.env[tune_ncx.ROUTER], "1")
+            self.assertTrue(tune_ncx.scheduler_only({"env": trial.env}))
+            self.assertFalse(tune_ncx.scheduler_only({"env": {**trial.env, tune_ncx.TMAX: "8192"}}))
+            self.assertTrue(tune_ncx.staged_trial(trial.env))
+            self.assertFalse(tune_ncx.staged_policy_matches(ctx.facts, trial.env))
+            log = LOG.replace("table: GTX", f"table: GTX, tmax {size}, experts int8")
+            self.assertTrue(tune_ncx.staged_policy_matches(parse_facts(log), trial.env))
+            for warning in ("clamping prefill chunk Tmax 2048 -> 512", "auto-selected Q8_0 KV cache"):
+                self.assertFalse(tune_ncx.staged_policy_matches(parse_facts(log + "\n[ncx] " + warning), trial.env))
+
+        with mock.patch.dict(os.environ, {tune_ncx.TMAX: "512"}):
+            self.assertFalse(sizes())
+        ctx.base_args.append("--tmax=1536")
+        self.assertFalse(sizes())
+        ctx.base_args.pop()
+        ctx.facts["ncx_tmax"] = 512
+        self.assertFalse(sizes())
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_priority_ranks_both_rates_against_the_same_baseline(self):
+        from contextlib import contextmanager
+        from tests.tuning.stub_session import FakeClock, StubSession
+        key = tune_ncx.TMAX
+
+        class Nano(StubSession):
+            @contextmanager
+            def engine(self, args, env, pre_start=None):
+                with super().engine(args, env, pre_start) as eng:
+                    eng.facts["ncx_tmax"] = int(env.get(key, 1024))
+                    eng.log_text = lambda: "[ncx] staged router wait after mixer and shared expert"
+                    measure = eng.measure
+
+                    def prompts(spec):
+                        run = measure(spec)
+                        run.pp_long_tok_s = {"2048": 200, "4096": 215}.get(env.get(key), 128)
+                        return run
+
+                    eng.measure = prompts
+                    yield eng
+
+        for use, expected in (("chat", None), ("input", "4096"), ("balanced", "2048")):
+            ctx = self._worker_ctx()
+            ctx.capabilities = frozenset({"ncx", "ncx_router", "ncx_staging", "ncx_batch"})
+            ctx.allow_placement = True
+            ctx.use = use
+            ctx.facts["ncx_tmax"] = 1024
+            clock = FakeClock()
+
+            def speed(args, env, tune):
+                if key in env:
+                    return 23 if env[key] == "2048" else 19
+                return 24 if tune_ncx.ROUTER in env else 20
+
+            session = Nano(model=speed, facts=ctx.facts, clock=clock, noise=0, run_s=10)
+            options = autotune.Options(mode="thorough", use=use, allow_placement=True, per_request=False)
+            tuner = autotune.Tuner(session, ctx.base_args, {}, ctx, options, clock=clock, sleep=clock.sleep,
+                                   system=session.system, total_ram_mib=32000, total_vram_mib=19000, quiet=lambda: None)
+            self.assertEqual(tuner._spec().long_tokens, 4096)
+            result = tuner.run()
+            self.assertEqual(result.outcome, "improved")
+            self.assertEqual(result.settings["env"].get(key), expected, use)
+            self.assertEqual(result.settings["env"][tune_ncx.ROUTER], "1")
+            if expected:
+                self.assertEqual(result.gain_pp_pct, 56.2 if use == "balanced" else 68.0)
+                self.assertEqual(result.answers["class"], "placement")
+
     def _worker_ctx(self):
         ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(),
                                            system={"gpus": []})

@@ -141,6 +141,10 @@ def parse_facts(text: str) -> dict[str, Any]:
                 facts["ncx_cpu_items"] = int(target[1])
         facts["ncx_staged_pool"] = "[ncx] experts: peer-pool (host-staged)" in low
         facts["ncx_pascal"] = "-> class pascal," in low
+        # ARCH reports the request before the memory planner can shrink it.
+        chunk = re.search(r"\[ncx\] arch [^\r\n]*\btmax (\d+)\b", low)
+        if chunk and "clamping prefill chunk" not in low and "auto-selected" not in low:
+            facts["ncx_tmax"] = int(chunk[1])
         # Confirm actual allocation after CUDA backoff, not just the requested budget.
         tiers = re.search(r"pinned ram (\d+\.\d+) gib \+ pageable ram (\d+\.\d+) gib", low)
         if tiers:

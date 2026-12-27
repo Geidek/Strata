@@ -69,7 +69,7 @@ class Options:
     goal: str = "speed"                       # speed | room
     reserve_mib: int = 0                      # graphics memory to leave free (goal room)
     ram_wish_pct: int = 0                     # system memory to leave free, in percent (goal room, e.g. 20)
-    use: str = "chat"                         # chat | coding
+    use: str = "chat"                         # chat | coding | input | balanced
     allow_placement: bool = False
     allow_nonrepeatable: bool = False
     budget_s: float | None = None             # quick 20 min, thorough 2 h
@@ -148,6 +148,7 @@ class TuneResult:
     classes: list[str] = field(default_factory=list)
     facts: dict[str, Any] = field(default_factory=dict)
     trials: list[dict[str, Any]] = field(default_factory=list)       # every engine run, for the history store
+    priority: str = "output"
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
@@ -159,18 +160,20 @@ def metric(run: dict[str, Any] | RunResult, use: str) -> float | None:
     """The number a configuration is judged on (6.1): decode speed for chat; for coding the geometric mean of decode
     speed and long-prompt speed (the 4K prompt when no long one was measured)."""
     get = (lambda k: run.get(k)) if isinstance(run, dict) else (lambda k: getattr(run, k, None))
-    if use == "prompt":                       # a prompt-only knob (the chunk size): long-prompt speed, the 4K prompt otherwise
+    if use in ("prompt", "input"):            # a prompt-only knob (the chunk size): long-prompt speed, the 4K prompt otherwise
         p = get("pp_long_tok_s") or get("pp_tok_s")
         return float(p) if p else None
     d = get("decode_tok_s")
     if not d:
         return None
-    if get("load_tok_s"):                     # #4821: a tune run with --concurrency judges on all the requests' tokens per second
+    if get("load_tok_s") and use != "balanced":  # #4821: a tune run with --concurrency judges on all the requests' tokens per second
         return float(get("load_tok_s"))
-    if use == "coding":
+    if use in ("coding", "balanced"):
         p = get("pp_long_tok_s") or get("pp_tok_s")
         if p:
             return math.sqrt(d * p)
+        if use == "balanced":
+            return None
     return float(d)
 
 
@@ -227,6 +230,10 @@ class Tuner:
         self.sleep = sleep
         self.system = system or session.system
         self.result = TuneResult(mode=self.o.mode, concurrency=max(1, int(self.o.concurrency or 1)))
+        if self.o.use in ("input", "balanced"):
+            self.result.priority = self.o.use
+            # Decode-only per-request probes cannot validate prompt gains.
+            self.o.per_request = False
         self.started = 0.0
         self.run_times: list[float] = []
         self.planned_runs = 0
@@ -514,6 +521,12 @@ class Tuner:
             # Scan a short prompt first. At Pascal prefill rates a 96K prompt
             # alone would exhaust the quick budget before a single comparison.
             deep = self.o.mode == "thorough"
+            # Use a fresh 4K request in every batch comparison. A 2K
+            # screening request alone cannot distinguish 2K and 4K chunks.
+            if (deep and "ncx_batch" in self.ctx.capabilities and self.ctx.allow_placement
+                    and self.ctx.context_tokens >= 8192):
+                return RequestSet(warmups=1, decodes=5, decode_tokens=160,
+                                  pp_tokens=512, long_tokens=4096)
             return RequestSet(warmups=1, decodes=5 if deep else 3, decode_tokens=160 if deep else 96,
                               pp_tokens=min(max(128, self.ctx.context_tokens // 2), 2048 if deep else 512),
                               long_tokens=4096 if deep and confirming and self.ctx.context_tokens >= 8192 else 0)
@@ -524,7 +537,7 @@ class Tuner:
             if not confirming and self.ctx.backend == "cuda" and self.ctx.vram_mib < 24000 and "--expert-profile" in self.ctx.base_args:
                 # Sample several chunks without spending the whole search on one long prompt.
                 long_tokens = min(long_tokens, 32768 if self.o.mode == "thorough" else 16384)
-        elif self.o.use == "coding" and self.o.mode == "thorough":
+        elif self.o.use in ("coding", "input", "balanced") and self.o.mode == "thorough":
             long_tokens = min(28000, int(0.8 * self.ctx.context_tokens))
         return RequestSet(warmups=2 if self.o.mode == "thorough" else 1, decodes=5, decode_tokens=200,
                           pp_tokens=4096 if self.ctx.context_tokens >= 6000 else 1024, long_tokens=long_tokens,
@@ -588,7 +601,8 @@ class Tuner:
         per_arm = o.rounds or 2
         arms = [ArmReport(p.arm.id, p.arm.label, dict(p.args), dict(p.env), p.arm.answer) for p in planned]
         by_id = {a.id: a for a in arms}
-        by_use = {p.arm.id: ("prompt" if p.arm.metric == "prompt" else o.use) for p in planned}
+        by_use = {p.arm.id: ("prompt" if p.arm.metric == "prompt" and o.use not in ("input", "balanced")
+                              else o.use) for p in planned}
         self.planned_runs = self.done_runs + per_arm * (len(planned) + 1) - 1 + 1 + (o.confirm_pairs or 0) * 2
         if not planned:
             self._say("plan", "No additional restart comparison fits this run")
@@ -715,7 +729,7 @@ class Tuner:
                 if um == "prompt":
                     if c.decode_tok_s and b.decode_tok_s:
                         pps.append(c.decode_tok_s / b.decode_tok_s)
-                elif c.pp_tok_s and b.pp_tok_s:
+                elif um not in ("input", "balanced") and c.pp_tok_s and b.pp_tok_s:
                     pps.append(c.pp_tok_s / b.pp_tok_s)
             rep.pairs = len(ratios)
             rep.faster = sum(1 for x in ratios if x > 1.0)
@@ -776,6 +790,8 @@ class Tuner:
                 ratios = [metric(c, fu) / metric(b, fu) for b, c in final_pairs if metric(c, fu) and metric(b, fu)]
                 pps = [c.decode_tok_s / b.decode_tok_s for b, c in final_pairs if c.decode_tok_s and b.decode_tok_s] if fu == "prompt" \
                     else [c.pp_tok_s / b.pp_tok_s for b, c in final_pairs if c.pp_tok_s and b.pp_tok_s]
+                if fu in ("input", "balanced"):
+                    pps = []  # the chosen metric already includes prompt throughput
                 need = max(2, int(math.ceil(0.8 * len(ratios)))) if len(ratios) >= 5 else len(ratios)
                 if (len(ratios) != n or not is_win(ratios, pps, threshold=threshold, need=need)
                         or not self._validated(final_pairs, chosen_env, confirm_spec, fu, split="--layer-split" in chosen_args)):
@@ -897,12 +913,16 @@ class Tuner:
             r.pairs = len(ratios)
             r.faster_pairs = sum(1 for x in ratios if x > 1.0)
             r.gain_pct = round(100 * (statistics.median(ratios) - 1.0), 1) if ratios else 0.0
+            if o.use in ("input", "balanced") or "NCX_TMAX" in chosen_env:
+                pps = [metric(c, "prompt") / metric(b, "prompt") for b, c in final_pairs
+                       if metric(b, "prompt") and metric(c, "prompt")]
             r.gain_pp_pct = round(100 * (statistics.median(pps) - 1.0), 1) if pps else 0.0
             dec = [c.decode_tok_s / b.decode_tok_s for b, c in final_pairs if c.decode_tok_s and b.decode_tok_s]
             r.gain_decode_pct = round(100 * (statistics.median(dec) - 1.0), 1) if dec else 0.0
             c_runs = [c for _, c in final_pairs]
             r.chosen = {"decode_tok_s": round(statistics.median([c.decode_tok_s for c in c_runs if c.decode_tok_s]), 2)
                         if any(c.decode_tok_s for c in c_runs) else None,
+                        "pp_tokens": (confirm_spec if o.confirm_pairs else spec).pp_tokens,
                         "long_tokens": (confirm_spec if o.confirm_pairs else spec).long_tokens,
                         # #5324: the 4K prompt's speed is what a recheck measures again, so it is the one kept as pp4k; the long prompt's
                         # is kept apart, never in its place
@@ -921,6 +941,8 @@ class Tuner:
             r.chosen = {k: r.base.get(k) for k in ("decode_tok_s", "pp_tok_s", "rss_peak_mib", "vram_used_mib")}
         if r.outcome == "improved":
             r.message = "+%.0f%% faster answers" % r.gain_pct if r.gain_pct >= 0.5 else "slightly faster"
+            if r.priority != "output":
+                r.message = f"Prompt speed {r.gain_pp_pct:+.1f}%, output speed {r.gain_decode_pct:+.1f}%"
         self._say("done", r.message or "Done")
 
     # ---- helpers
@@ -947,7 +969,7 @@ class Tuner:
                    *, split: bool = False) -> bool:
         """Require complete measurements before comparing prompt rates, including after a fresh start."""
         from strata_control import tune_ncx
-        if split or tune_ncx.staged_trial(env):
+        if split or tune_ncx.staged_trial(env) or use in ("input", "balanced"):
             # Missing baseline rates would otherwise disappear from the paired ratios.
             for pair in rows:
                 if pair[1].min_avail_mib is None or pair[1].min_avail_mib < self.o.min_free_ram_mib:
@@ -962,7 +984,7 @@ class Tuner:
         if cache and any(c.min_avail_mib is None or c.min_avail_mib < self.o.min_free_ram_mib
                          or not (b.pp_tok_s and c.pp_tok_s) for b, c in rows):
             return False
-        if spec.long_tokens and use != "prompt":
+        if spec.long_tokens and use not in ("prompt", "input", "balanced"):
             rates = [c.pp_long_tok_s / b.pp_long_tok_s for b, c in rows if b.pp_long_tok_s and c.pp_long_tok_s]
             if (cache and len(rates) != len(rows)) or (rates and statistics.median(rates) < 0.98):
                 return False
@@ -1241,7 +1263,9 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
     spec = RequestSet(warmups=1, decodes=3, decode_tokens=200, pp_tokens=4096 if ctx.context_tokens >= 6000 else 1024, long_tokens=0)
     from strata_control import tune_ncx
     cache = tune_ncx.staged_trial(env) or any(k in env for k in tune_knobs.CACHE_ENV)
-    if cache and stored.get("pp_long_tok_s") and stored.get("long_tokens"):
+    if ctx.family == "nemochonk" and stored.get("pp_tokens") in (512, 2048):
+        spec.pp_tokens = stored["pp_tokens"]
+    if (cache or ctx.use in ("input", "balanced")) and stored.get("pp_long_tok_s") and stored.get("long_tokens"):
         spec.long_tokens = min(int(stored["long_tokens"]), 98304, int(0.8 * ctx.context_tokens))
     if ctx.backend == "sycl":
         spec.pp_tokens = 0                         # the A750's 4K prompt takes a minute: decode only (8.3)

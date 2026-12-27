@@ -256,7 +256,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     old_policy, new_policy = old.get("memory_policy") or {}, now.get("memory_policy") or {}
     guarded = (*tune_knobs.CACHE_ENV, "STRATA_PASCAL_DOWN512", "STRATA_PASCAL_VERIFY",
                "NCX_PEER_PACKET", "NCX_PEER_EARLY", "NCX_PEER_HISTORY", "STRATA_PASCAL_GU128", "STRATA_SPLIT_BOUNCE", "STRATA_SPLIT_COMMIT_ASYNC",
-               "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_CPU_FIRST", "NCX_PEER_ROUTER", "NCX_PEER_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB")
+               "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_CPU_FIRST", "NCX_PEER_ROUTER", "NCX_PEER_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB", "NCX_TMAX")
     if (any(k in tuned_env for k in guarded) and old_policy != new_policy
             or "experts" in old_policy and old_policy.get("experts") != new_policy.get("experts")):
         hard.append("the expert cache or GPU layout changed")
@@ -369,6 +369,7 @@ def create(result: dict[str, Any], *, choices: dict[str, Any], identity: dict[st
         "baseline": {"args": base_args or {}, "decode_tok_s": base.get("decode_tok_s"), "pp4k_tok_s": base.get("pp_tok_s"),
                      "pairs": result.get("pairs"), "noise_aa_decode": (result.get("noise") or {}).get("aa_gap")},
         "measured": {"decode_tok_s": chosen.get("decode_tok_s"), "pp4k_tok_s": chosen.get("pp_tok_s"),
+                     "pp_tokens": chosen.get("pp_tokens"),
                      "pp_long_tok_s": chosen.get("pp_long_tok_s"), "long_tokens": chosen.get("long_tokens"),
                      "vram_peak_mib": chosen.get("vram_used_mib"), "rss_peak_mib": chosen.get("rss_peak_mib"),
                      "pairs": result.get("pairs"), "faster_pairs": result.get("faster_pairs"),

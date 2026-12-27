@@ -546,6 +546,37 @@ class NemoChonkTuning(unittest.TestCase):
                     runner.tune()
                 self.assertEqual("--allow-small-differences" in spawn.call_args.args[0], expect)
 
+    def test_launch_priority_roundtrip_and_report(self):
+        import argparse
+        from strata_cli.launch import cmd
+        from strata_cli.launch.runner import tune_words
+
+        with Home():
+            parser = argparse.ArgumentParser()
+            cmd.add_parsers(parser.add_subparsers())
+            self.assertEqual(S.LaunchSettings.from_dict({}).tune_priority, "output")
+            store.save(S.LaunchSettings(family="nemochonk", model="Compact", name="Nano"), "Nano")
+            for priority in ("input", "balanced"):
+                a = parser.parse_args(["launch", "--preset", "Nano", "--tune", "thorough", "--tune-priority", priority])
+                s, _ = cmd.settings_from_args(a, catalog=catalog(HW_12))
+                self.assertTrue(a.retune)
+                self.assertIn("--tune-priority " + priority, S.flags_text(s))
+                self.assertEqual(S.LaunchSettings.from_dict(s.to_dict()).tune_priority, priority)
+                runner = Runner(s, catalog=catalog(HW_12), retune=True)
+                proc = mock.Mock(returncode=0)
+                proc.poll.return_value = 0
+                proc.stdout.readlines.return_value = []
+                with (mock.patch.object(runner, "tuning_applies", return_value=True),
+                      mock.patch.object(runner, "stop_own_server_for_tuning"),
+                      mock.patch.object(runner, "_spawn", return_value=proc) as spawn):
+                    runner.tune()
+                argv = spawn.call_args.args[0]
+                self.assertEqual(argv[argv.index("--use") + 1], priority)
+                self.assertNotIn("--allow-small-differences", argv)
+                _, msg = tune_words(dict(outcome="improved", priority=priority, gain_pp_pct=65, gain_decode_pct=-5))
+                self.assertIn("+65.0%", msg)
+                self.assertIn("-5.0%", msg)
+
     def test_retune_uses_the_existing_profile_and_only_exact_candidates(self):
         with Home():
             runner = Runner(S.LaunchSettings(family="nemochonk", model="Compact", name="Nano",

@@ -67,7 +67,7 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
                 kernel_args = {"--layer-split": target}
             # A four-layer grid can miss the cost estimate by two full
             # layers. Only spend the extra trial on an eligible XL split.
-            refine = (ctx.allow_placement and ctx.use == "chat" and ctx.context_tokens >= 65536
+            refine = (ctx.allow_placement and ctx.use in ("chat", "input", "balanced") and ctx.context_tokens >= 65536
                       and 0 < ctx.vram_mib < 24000 and build_of_model_name(ctx.model_name) == "UD-Q4_K_XL")
             if refine:
                 nearby = 2 * round(ideal / 2)

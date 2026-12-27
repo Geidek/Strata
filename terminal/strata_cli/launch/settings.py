@@ -30,6 +30,7 @@ PICTURE_SHORT = {"off": "off", "on": "on", "cpu": "on, read by the processor", "
 ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "address": "One address only", "cloudflare": "Cloudflare tunnel",
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
+TUNE_PRIORITIES = ("output", "input", "balanced")
 VISION_MODES = ("off", "on", "gpu", "cpu")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
 #: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS + PLE_CHOICES; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it) for
@@ -218,6 +219,7 @@ class LaunchSettings:
     # Nano previously ignored the shared checkbox, including in old profiles.
     # Require a fresh choice on this launch before comparing expert placement.
     nano_placement: bool = field(default=False, repr=False, compare=False)
+    tune_priority: str = "output"
 
     @property
     def allow_tuning_changes(self) -> bool:
@@ -242,6 +244,8 @@ class LaunchSettings:
     def from_dict(cls, data: dict[str, Any]) -> "LaunchSettings":
         known = {f.name for f in fields(cls)} - {"nano_placement"}
         clean = {k: v for k, v in (data or {}).items() if k in known}
+        if clean.get("tune_priority") not in TUNE_PRIORITIES:
+            clean.pop("tune_priority", None)
         if isinstance(clean.get("extra"), dict):
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
@@ -1044,6 +1048,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         if s.expert_skip:
             parts.append(f"--expert-skip {s.expert_skip}")
         parts.append(f"--tune {s.tune}")
+        if s.tune_priority != "output":
+            parts.append(f"--tune-priority {s.tune_priority}")
         if s.allow_tuning_changes:
             parts.append("--tune-allow-small")
         parts.append(f"--listen {s.listen}" if s.access == "address" and s.listen else f"--access {s.access}")

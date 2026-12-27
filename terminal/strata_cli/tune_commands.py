@@ -32,7 +32,7 @@ def add_tune_auto(tune_sp: argparse._SubParsersAction) -> None:
     p.add_argument("--goal", default="speed", help="speed (full performance), room (leave memory free), or room:MiB "
                                                    "(leave that much graphics memory free)")
     p.add_argument("--leave-ram", type=int, default=0, metavar="PERCENT", help="leave this share of system memory free (0-50)")
-    p.add_argument("--use", choices=("chat", "coding"), default="chat", help="coding judges long-prompt speed as well")
+    p.add_argument("--use", choices=("chat", "coding", "input", "balanced"), default="chat", help="prefer generation, coding, input throughput or an equal balance")
     p.add_argument("--concurrency", type=int, default=1, metavar="N",
                    help="judge every setting on N requests at once (2 to 8), not one at a time; for a model that serves several people or agents together")
     p.add_argument("--allow-small-differences", action="store_true",
@@ -366,6 +366,9 @@ def auto(a: argparse.Namespace) -> int:
             ctx.capabilities |= {"ncx_router"}
             if tune_ncx.has_switches(exe, tune_ncx.ITEMS, tune_ncx.READERS, tune_ncx.PROMO, tune_ncx.CAP):
                 ctx.capabilities |= {"ncx_staging"}
+                if (opts.mode == "thorough" and opts.allow_placement and ctx.gpu_count == 2
+                        and tune_ncx.has_switches(exe, tune_ncx.TMAX)):
+                    ctx.capabilities |= {"ncx_batch"}
                 if opts.mode == "thorough" and tune_ncx.has_switches(exe, tune_ncx.EARLY, tune_ncx.PACKET, tune_ncx.HISTORY):
                     ctx.capabilities |= {"ncx_peer_trials"}
         if tune_ncx.has_switches(exe, tune_ncx.CPU_FIRST):
@@ -492,14 +495,16 @@ def _plan_words(p: dict[str, Any]) -> str:
 def _human_result(r: dict[str, Any], saved: dict[str, Any] | None) -> str:
     lines = [""]
     if r["outcome"] == "improved":
-        lines.append(f"Done in {r['seconds'] / 60:.0f} min: +{r['gain_pct']:.0f}% faster answers"
+        gain = (r["message"] if r.get("priority") in ("input", "balanced")
+                else f"+{r['gain_pct']:.0f}% faster answers")
+        lines.append(f"Done in {r['seconds'] / 60:.0f} min: {gain}"
                      + (f", saved as '{saved['name']}'." if saved else "."))
         s = r["settings"]
         shown = {**{k: v for k, v in s["args"].items()}, **s["env"], **{f"per request {k}": v for k, v in s["per_request"].items()}}
         lines.append("  Changed: " + ", ".join(f"{k} {v}" for k, v in shown.items()))
         if (r.get("concurrency") or 1) > 1:
             lines.append(f"  Measured with {r['concurrency']} requests at once.")
-        lines.append(f"  Measured: {r['base'].get('decode_tok_s')} -> {r['chosen'].get('decode_tok_s')} tok/s "
+        lines.append(f"  Output: {r['base'].get('decode_tok_s')} -> {r['chosen'].get('decode_tok_s')} tok/s "
                      f"({r['faster_pairs']} of {r['pairs']} pairs faster)")
         from strata_control.tune_knobs import ANSWER_NOTICE
         from strata_control.tune_knobs import ANSWER_NOTICE_UNSTEADY

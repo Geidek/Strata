@@ -1699,21 +1699,26 @@ class ParallelScreen(Base):
 
 class TuningScreen(Base):
     step_id = "tuning"
-    hints = "↑↓ choose   Enter next   a answer-changing settings on/off   Esc back   ? help"
+    hints = "↑↓ choose   Enter next   p priority   a answer changes   Esc back   ? help"
     help_text = ("Tuning measures a few settings on this computer and keeps only real gains. It runs after the model is downloaded, "
-                 "before serving starts. You can stop it at any time: nothing changes until it is done.")
+                 "before serving starts. Press P to choose Output for generation, Input for reading prompts, or Balanced for "
+                 "the geometric mean of both rates. Input and Balanced can trade slower generation for faster reading. "
+                 "Press A separately to allow changes that may affect replies.")
 
-    BINDINGS = Base.BINDINGS + [Binding("a", "allow", "Allow", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("a", "allow", "Allow", show=False),
+                                Binding("p", "priority", "Priority", show=False)]
 
     def body(self) -> ComposeResult:
         yield Static(Text("Tune for the best speed on this computer?", style=f"bold {ACCENT}"), markup=False)
         yield Menu([("", 12), ("", 22), ("", 0)], id="menu")
+        yield Static("", id="priorityline", markup=False)
         yield Static("", id="allowline", markup=False)
 
     def on_mount(self) -> None:
         s = self.ctx.settings
+        self.original_priority = s.tune_priority
         if s.family == "nemochonk":
-            self.hints = "↑↓ choose   Enter next   a placement trials on/off   Esc back   ? help"
+            self.hints = "↑↓ choose   Enter next   p priority   a placement trials   Esc back   ? help"
         items = [Item(["Quick", "about 20 minutes", "checks the most likely gains"], key="quick"),
                  Item(["Thorough", "up to 2 hours", "tries more settings, measures each one several times"], key="thorough"),
                  Item(["Skip", "", "use the default settings (already good on most computers)"], key="skip")]
@@ -1723,6 +1728,14 @@ class TuningScreen(Base):
         self.paint()
 
     def refresh_body(self) -> None:
+        priority = self.ctx.settings.tune_priority
+        line = Text("  Priority   ", style=MUTE)
+        for key in S.TUNE_PRIORITIES:
+            selected = key == priority
+            line.append(f"[{key.title()}]" if selected else key.title(), style=f"bold {ACCENT}" if selected else MUTE)
+            line.append("   ")
+        line.append("P to change", style=MUTE)
+        self.query_one("#priorityline", Static).update(line)
         if self.ctx.settings.family == "nemochonk":
             on = self.ctx.settings.nano_placement
             self.query_one("#allowline", Static).update(Text(
@@ -1744,6 +1757,12 @@ class TuningScreen(Base):
         return Text("Tuning is optional: it keeps only real gains, and the result is a preset the Strata app can use too. Close other heavy "
                     "programs while it measures." + later, style=MUTE)
 
+    def action_priority(self) -> None:
+        s = self.ctx.settings
+        choices = S.TUNE_PRIORITIES
+        s.tune_priority = choices[(choices.index(s.tune_priority) + 1) % len(choices)]
+        self.paint()
+
     def action_allow(self) -> None:
         s = self.ctx.settings
         if s.family == "nemochonk":
@@ -1754,6 +1773,8 @@ class TuningScreen(Base):
 
     def commit(self) -> None:
         self.ctx.settings.tune = self.menu().current.key
+        if self.ctx.settings.tune != "skip" and self.ctx.settings.tune_priority != self.original_priority:
+            self.ctx.retune = True
         self.ctx.tune_chosen = True
 
 
@@ -2294,7 +2315,8 @@ class SaveScreen(Base):
                  *([("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({8 if (self.ctx.computer.main_vram_gb or 0) >= 22 else 4 if (self.ctx.computer.main_vram_gb or 0) >= 15 else 1})")] if is_inkling else
                    [] if is_hy4 else [
                      ("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({fit_parallel_for(self.ctx.catalog, s, self.ctx.computer.main_vram_gb, engine_backend())})"),
-                     ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]),
+                     ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]
+                      + (f" · {s.tune_priority.title()}" if s.tune != "skip" else "")),
                  ]),
                  ("Access", f"{S.ACCESS_WORDS[s.access]}, port {s.port}" + (", API key on" if s.api_key else ", no API key")),
                  # S9: with the person's own files, "Storage" was the folder ABOVE their model files and read like where the model is kept

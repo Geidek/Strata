@@ -217,6 +217,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
                    "Main does the last steps of every answer; a helper holds part of the model")
     g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
+    g.add_argument("--tune-priority", choices=S.TUNE_PRIORITIES,
+                   help="rank tuning results by generation speed, prompt speed or their geometric mean")
     g.add_argument("--tune-allow-small", action="store_true", help="let the tuner also try settings that can change answers very slightly")
     g.add_argument("--dspark", metavar="WORD", help=argparse.SUPPRESS)               # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--turbo", action="store_true",
@@ -439,6 +441,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.gpus = None
     if a.tune:
         s.tune = a.tune
+    if getattr(a, "tune_priority", None):
+        if a.tune_priority != s.tune_priority and a.tune in ("quick", "thorough"):
+            a.retune = True
+        s.tune_priority = a.tune_priority
     if a.tune_allow_small:
         if s.family == "nemochonk":
             s.nano_placement = True

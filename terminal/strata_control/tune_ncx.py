@@ -22,6 +22,8 @@ RAM_OVERRIDES = (RAM_KEEP, "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB", "STRATA_
 PIN = "NCX_PIN_LIMIT_GIB"
 ITEMS = "NCX_CPU_ITEMS"
 READERS = "NCX_PP_READERS"
+TMAX = "NCX_TMAX"
+PREFILL_BATCHES = ("1536", "2048", "4096")
 CAP = "NCX_CPU_MAX_PAGEABLE"
 PROMO = "NCX_PROMO_BUDGET"
 PACKET = "NCX_PEER_PACKET"
@@ -29,7 +31,7 @@ EARLY = "NCX_PEER_EARLY"
 HISTORY = "NCX_PEER_HISTORY"
 PEER_TRIALS = (PACKET, EARLY, HISTORY)
 # Only these single-setting trials can extend the complete router schedule.
-STAGED = ({ITEMS: "2"}, {READERS: "6"}, *({k: "1"} for k in PEER_TRIALS),
+STAGED = (*({TMAX: size} for size in PREFILL_BATCHES), {ITEMS: "2"}, {READERS: "6"}, *({k: "1"} for k in PEER_TRIALS),
           {PIN: "4"}, {PIN: "2"}, {PIN: "1"}, {CAP: "2"}, {PROMO: "1"})
 
 
@@ -54,6 +56,15 @@ def _staged_trials(ctx, mode, fixed, router, add):
             and ctx.facts.get("ncx_promo_budget") == 3
             and not any(k in fixed for k in (*WORKER_ENV, PROMO, "NCX_ASYNC_PROMO"))
             and not any(a.partition("=")[0] == "--cpu-experts" for a in ctx.base_args)):
+        # Peer-pool prefill uses the per-device workspace (Tmax).
+        # A larger workspace displaces experts on both cards. Compare complete
+        # policies under the selected tuning priority.
+        if (mode == "thorough" and "ncx_batch" in ctx.capabilities and ctx.allow_placement
+                and ctx.context_tokens >= 8192 and ctx.facts.get("ncx_tmax") == 1024
+                and TMAX not in fixed and not any(a.partition("=")[0] == "--tmax" for a in ctx.base_args)):
+            for size in PREFILL_BATCHES:
+                add("batch" + size, f"Read prompts in blocks of {size} tokens",
+                    {**router, TMAX: size}, "placement")
         if ITEMS not in fixed:
             add("rows", "Use larger CPU row blocks for expert misses", {**router, ITEMS: "2"})
         if mode == "thorough":
@@ -79,14 +90,16 @@ def _staged_trials(ctx, mode, fixed, router, add):
 
 
 def staged_trial(env):
-    return ROUTER in env and any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO, *PEER_TRIALS))
+    return ROUTER in env and any(k in env for k in (TMAX, ITEMS, READERS, PIN, CAP, PROMO, *PEER_TRIALS))
 
 
 def staged_policy_matches(facts, env):
     """A failed lock or an ignored setting must never win under the requested name."""
-    if not any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO, *PEER_TRIALS)):
+    if not any(k in env for k in (TMAX, ITEMS, READERS, PIN, CAP, PROMO, *PEER_TRIALS)):
         return True
     if not all(facts.get(k) for k in ("ncx_pascal", "ncx_staged_pool", "ncx_cpu", "ncx_async_promo")):
+        return False
+    if TMAX in env and (env[TMAX] not in PREFILL_BATCHES or facts.get("ncx_tmax") != int(env[TMAX])):
         return False
     if PIN in env and (abs(facts.get("ncx_pin_gib", -1) - int(env[PIN])) > 0.01
                        or facts.get("ncx_pageable_gib", 0) <= 0):
