@@ -364,6 +364,8 @@ def auto(a: argparse.Namespace) -> int:
             ctx.capabilities |= {"ncx_workers"}
         if tune_ncx.has_switches(exe, tune_ncx.ROUTER):
             ctx.capabilities |= {"ncx_router"}
+            if tune_ncx.has_switches(exe, tune_ncx.ITEMS, tune_ncx.READERS, tune_ncx.PROMO, tune_ncx.CAP):
+                ctx.capabilities |= {"ncx_staging"}
         if tune_ncx.has_switches(exe, tune_ncx.CPU_FIRST):
             ctx.capabilities |= {"ncx_cpu_first"}
         opts.per_request = False

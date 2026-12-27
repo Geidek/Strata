@@ -87,6 +87,58 @@ class NanoTuning(TestCase):
                 run = tuner._run(self.ctx.base_args, {key: "1"}, tuner._spec(), "uploads")
                 self.assertEqual(run.status, "PASS" if present else "UNSUPPORTED")
 
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_staged_trials_require_active_policy_and_placement_consent(self):
+        ctx = self._worker_ctx()
+        ctx.capabilities |= {"ncx_router", "ncx_staging"}
+        ctx.facts = parse_facts(LOG + " + pinned RAM 0.00 GiB + pageable RAM 10.77 GiB\n[ncx] vision encoder on CPU: on")
+        def plan(mode="thorough"):
+            return {p.arm.id: p for p in tune_knobs.plan_arms(ctx, mode=mode)[0]}
+        exact = plan()
+        self.assertIn("ncx_rows", plan("quick"))
+        self.assertNotIn("ncx_readers", plan("quick"))
+        self.assertIn("ncx_readers", exact)
+        ctx.allow_placement = True
+        trials = plan()
+        self.assertEqual(set(trials) - set(exact),
+                         {"ncx_pin1", "ncx_pin2", "ncx_pin4", "ncx_spill2", "ncx_promo1"})
+        for trial in trials.values():
+            self.assertTrue(tune_ncx.scheduler_only({"env": trial.env}), trial)
+        for key in ("ncx_pin4", "ncx_spill2", "ncx_promo1", "ncx_rows"):
+            self.assertFalse(tune_ncx.staged_policy_matches(ctx.facts, trials[key].env))
+        pinned = trials["ncx_pin4"].env
+        for gib, ok in ((3.0, False), (4.0, True)):
+            self.assertEqual(tune_ncx.staged_policy_matches({**ctx.facts, "ncx_pin_gib": gib}, pinned), ok)
+        for bad in ({**pinned, tune_ncx.ITEMS: "2"}, {**pinned, tune_ncx.PIN: "8"},
+                    {**pinned, tune_ncx.ROUTER: "0"}, {tune_ncx.PIN: "4"}):
+            self.assertFalse(tune_ncx.scheduler_only({"env": bad}))
+        ctx.fixed_env = {tune_ncx.ITEMS: "4", "NCX_PP_READAHEAD": "0"}
+        ctx.base_args.append("--ram-gib=5")
+        self.assertFalse(any({tune_ncx.ITEMS, tune_ncx.READERS, tune_ncx.PIN} & p.env.keys() for p in plan().values()))
+        ctx.fixed_env = {}
+        ctx.facts["ncx_cpu_caps"] = [12, 4]
+        self.assertNotIn("ncx_spill2", plan())
+        self.assertNotIn("ncx_rows", plan())
+
+    def test_recheck_rejects_failed_pin_and_missing_reader_path(self):
+        from tests.tuning.stub_session import StubSession
+        for extra in ({tune_ncx.PIN: "4"}, {tune_ncx.READERS: "6"}):
+            env = {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", tune_ncx.ROUTER: "1", **extra}
+            facts = parse_facts(LOG + " + pinned RAM 0.00 GiB + pageable RAM 10.77 GiB")
+            session = StubSession(model=lambda *args: 21, facts=facts, noise=0)
+            with mock.patch("tests.tuning.stub_session.StubEngine.log_text", create=True,
+                            return_value=autotune._FIRST_USE_MARKERS[tune_ncx.ROUTER]):
+                out = autotune.recheck(session, self.ctx.base_args, {"settings": {"env": env}}, ctx=self.ctx)
+            self.assertEqual(out["verdict"], "retune")
+            self.assertIn("UNSUPPORTED", out["reason"])
+
+    def test_rows_and_promotion_log(self):
+        facts = parse_facts(LOG.replace("promo_budget=3", "promo_budget=1") +
+                            "\n[ncx] CPU row target: 2 items per thread")
+        self.assertTrue(tune_ncx.staged_policy_matches(facts, {tune_ncx.ITEMS: "2"}))
+        self.assertTrue(tune_ncx.staged_policy_matches(facts, {tune_ncx.PROMO: "1"}))
+        self.assertFalse(tune_ncx.staged_policy_matches(facts, {tune_ncx.ITEMS: "4"}))
+
     def _worker_ctx(self):
         ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(),
                                            system={"gpus": []})

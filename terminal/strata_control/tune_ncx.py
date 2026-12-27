@@ -19,6 +19,63 @@ WORKER_ENV = {WORKERS: "8", "NCX_CPU_MAX_PINNED": "12", "NCX_CPU_MAX_PAGEABLE": 
 RAM_OVERRIDES = (RAM_KEEP, "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB", "STRATA_RAM_KEEP_GIB")
 
 
+PIN = "NCX_PIN_LIMIT_GIB"
+ITEMS = "NCX_CPU_ITEMS"
+READERS = "NCX_PP_READERS"
+CAP = "NCX_CPU_MAX_PAGEABLE"
+PROMO = "NCX_PROMO_BUDGET"
+# Only these single-setting trials can extend the complete router schedule.
+STAGED = ({ITEMS: "2"}, {READERS: "6"},
+          {PIN: "4"}, {PIN: "2"}, {PIN: "1"}, {CAP: "2"}, {PROMO: "1"})
+
+
+def _staged_trials(ctx, mode, fixed, router, add):
+    # Compare one change at a time against the same staged schedule.
+    # Only propose experiments with a known Windows CPU miss policy.
+    if ("ncx_staging" in ctx.capabilities and worker_policy_matches(ctx.facts, 6)
+            and ctx.logical_threads == 12 and not ctx.hybrid_cpu
+            and ctx.facts.get("ncx_promo_budget") == 3
+            and not any(k in fixed for k in (*WORKER_ENV, PROMO, "NCX_ASYNC_PROMO"))
+            and not any(a.partition("=")[0] == "--cpu-experts" for a in ctx.base_args)):
+        if ITEMS not in fixed:
+            add("rows", "Use larger CPU row blocks for expert misses", {**router, ITEMS: "2"})
+        if mode == "thorough":
+            if READERS not in fixed and "NCX_PP_READAHEAD" not in fixed:
+                add("readers", "Preload experts with six readers", {**router, READERS: "6"})
+            if (ctx.facts.get("ncx_pageable_vision") and PIN not in fixed
+                    and not any(k in fixed for k in RAM_OVERRIDES)
+                    and not any(a.partition("=")[0] == "--ram-gib" for a in ctx.base_args)):
+                for cap in ("4", "2", "1"):
+                    if ctx.facts.get("ncx_pageable_gib", 0) > int(cap):
+                        add("pin" + cap, f"Lock up to {cap} GiB of expert copies",
+                            {**router, PIN: cap}, "placement")
+            if ctx.facts.get("ncx_pageable_gib", 0) > 0:
+                add("promo1", "Promote at most one CPU expert per layer",
+                    {**router, PROMO: "1"}, "placement")
+                add("spill2", "Send misses beyond two pageable CPU experts to the GPU",
+                    {**router, CAP: "2"}, "placement")
+
+
+def staged_trial(env):
+    return ROUTER in env and any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO))
+
+
+def staged_policy_matches(facts, env):
+    """A failed lock or an ignored setting must never win under the requested name."""
+    if not any(k in env for k in (ITEMS, READERS, PIN, CAP, PROMO)):
+        return True
+    if not all(facts.get(k) for k in ("ncx_pascal", "ncx_staged_pool", "ncx_cpu", "ncx_async_promo")):
+        return False
+    if PIN in env and (abs(facts.get("ncx_pin_gib", -1) - int(env[PIN])) > 0.01
+                       or facts.get("ncx_pageable_gib", 0) <= 0):
+        return False
+    if ITEMS in env and facts.get("ncx_cpu_items") != int(env[ITEMS]):
+        return False
+    if CAP in env and facts.get("ncx_cpu_caps") != [12, int(env[CAP])]:
+        return False
+    return PROMO not in env or facts.get("ncx_promo_budget") == int(env[PROMO])
+
+
 def has_switches(exe, *names: str) -> bool:
     """Portable bundles can select an older engine. Check that build before timing it."""
     try:
@@ -37,6 +94,11 @@ def scheduler_only(settings: dict) -> bool:
     env = settings.get("env") or {}
     if not isinstance(env, dict):
         return False
+    if ROUTER in env:
+        extra = {k: v for k, v in env.items() if k not in (WAIT, OVERLAP, ROUTER, RAM_KEEP)}
+        if extra and extra not in STAGED:
+            return False
+        env = {k: v for k, v in env.items() if k not in extra}
     for option in (CPU_FIRST, ROUTER):
         if option in env:
             if (env[option] != "1" or env.get(WAIT) != "1" or env.get(OVERLAP) != "1"
@@ -87,19 +149,20 @@ def arms(ctx, mode):
             and not any(a.partition("=")[0] == "--ram-gib" for a in ctx.base_args)):
         keep = "7" if spare >= 0 else "8"
 
-    def add(key, label, env):
+    def add(key, label, env, answer="exact"):
         if keep and (WAIT in env or OVERLAP in env):
             env = {**env, RAM_KEEP: keep}
             label += f" (reserve {keep} GiB before loading pageable experts)"
-        candidates.append(Arm("ncx_" + key, label, "exact", env=env, families=("nemochonk",),
+        candidates.append(Arm("ncx_" + key, label, answer, env=env, families=("nemochonk",),
                               backends=("cuda",), classes=("A", "B", "C")))
 
     if wait and overlap:
         add("wait_overlap", "Wake CPU workers on completion and overlap both GPUs", {WAIT: "1", OVERLAP: "1"})
         if ctx.facts.get("ncx_pascal"):
             if "ncx_router" in ctx.capabilities and ROUTER not in fixed and fixed.get(CPU_FIRST) != "1":
-                add("router", "Queue the mixer and shared expert before waiting for router IDs",
-                    {WAIT: "1", OVERLAP: "1", ROUTER: "1"})
+                router = {WAIT: "1", OVERLAP: "1", ROUTER: "1"}
+                add("router", "Queue the mixer and shared expert before waiting for router IDs", router)
+                _staged_trials(ctx, mode, fixed, router, add)
             if "ncx_cpu_first" in ctx.capabilities and CPU_FIRST not in fixed and fixed.get(ROUTER) != "1":
                 add("cpu_first", "Start CPU misses before uploading the resident expert list",
                     {WAIT: "1", OVERLAP: "1", CPU_FIRST: "1"})
