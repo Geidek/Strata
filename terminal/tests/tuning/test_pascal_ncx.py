@@ -24,6 +24,46 @@ class NanoTuning(TestCase):
         self.ctx.facts = parse_facts(LOG)
         self.ctx.capabilities = frozenset({"ncx"})
 
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_cpu_first_is_a_complete_opt_in_staged_pascal_trial(self):
+        def trials(mode="thorough"):
+            return [p.env for p in tune_knobs.plan_arms(self.ctx, mode=mode)[0] if tune_ncx.CPU_FIRST in p.env]
+
+        self.assertFalse(trials())
+        self.ctx.capabilities |= {"ncx_cpu_first"}
+        env, = trials()
+        self.assertEqual(trials("quick"), [env])
+        self.assertEqual(env, {tune_ncx.WAIT: "1", tune_ncx.OVERLAP: "1", tune_ncx.CPU_FIRST: "1"})
+        self.assertTrue(tune_ncx.scheduler_only({"env": env}))
+        for invalid in ({tune_ncx.CPU_FIRST: "1"}, {**env, tune_ncx.WAIT: "0"}, {**env, **tune_ncx.WORKER_ENV}):
+            self.assertFalse(tune_ncx.scheduler_only({"env": invalid}))
+        self.ctx.fixed_env = {tune_ncx.CPU_FIRST: "0"}
+        self.assertFalse(trials())
+        self.ctx.fixed_env = {}
+        self.ctx.facts["ncx_staged_pool"] = False
+        self.assertFalse(trials())
+
+    def test_only_score_upload_paths_seen_during_measurement(self):
+        from contextlib import contextmanager
+        from tests.tuning.stub_session import FakeClock, StubSession
+
+        class UploadSession(StubSession):
+            @contextmanager
+            def engine(self, args, env, pre_start=None):
+                with super().engine(args, env, pre_start) as eng:
+                    eng.log_text = lambda: self.log
+                    yield eng
+
+        for key, marker in autotune._UPLOAD_MARKERS.items():
+            for present in (False, True):
+                clock = FakeClock()
+                session = UploadSession(model=lambda *args: 20, clock=clock, noise=0)
+                session.log = marker if present else "ready"
+                tuner = autotune.Tuner(session, self.ctx.base_args, {}, self.ctx, autotune.Options(),
+                                       clock=clock, sleep=clock.sleep, system=session.system, quiet=lambda: None)
+                run = tuner._run(self.ctx.base_args, {key: "1"}, tuner._spec(), "uploads")
+                self.assertEqual(run.status, "PASS" if present else "UNSUPPORTED")
+
     def _worker_ctx(self):
         ctx = autotune.context_from_config(self.cfg, engine_backend="cuda", opts=autotune.Options(),
                                            system={"gpus": []})

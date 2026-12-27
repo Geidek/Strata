@@ -8,6 +8,7 @@ import sys
 
 WAIT = "NCX_CPU_ATOMIC_WAIT"
 OVERLAP = "NCX_PEER_OVERLAP"
+CPU_FIRST = "NCX_PEER_CPU_FIRST"
 RAM_KEEP = "NCX_RAM_KEEP_GIB"
 # Setting the worker count explicitly changes NCX's automatic miss policy. Keep
 # both caps and admission at the measured six-thread values for this comparison.
@@ -33,6 +34,11 @@ def supported(exe) -> bool:
 def scheduler_only(settings: dict) -> bool:
     """Never replay Flash-Next flags or per-request changes on NCX."""
     env = settings.get("env") or {}
+    if isinstance(env, dict) and CPU_FIRST in env:
+        if (env.get(CPU_FIRST) != "1" or env.get(WAIT) != "1" or env.get(OVERLAP) != "1"
+                or set(env) - {WAIT, OVERLAP, CPU_FIRST, RAM_KEEP}):
+            return False
+        env = {k: v for k, v in env.items() if k != CPU_FIRST}
     if isinstance(env, dict) and WORKERS in env:
         if env.get(WAIT) != "1" or env.get(OVERLAP) != "1" or any(env.get(k) != v for k, v in WORKER_ENV.items()):
             return False
@@ -87,6 +93,9 @@ def arms(ctx, mode):
 
     if wait and overlap:
         add("wait_overlap", "Wake CPU workers on completion and overlap both GPUs", {WAIT: "1", OVERLAP: "1"})
+        if "ncx_cpu_first" in ctx.capabilities and ctx.facts.get("ncx_pascal") and CPU_FIRST not in fixed:
+            add("cpu_first", "Start CPU misses before uploading the resident expert list",
+                {WAIT: "1", OVERLAP: "1", CPU_FIRST: "1"})
         if (mode == "thorough" and "ncx_workers" in ctx.capabilities
                 and ctx.logical_threads == 12 and not ctx.hybrid_cpu
                 and worker_policy_matches(ctx.facts, 6)

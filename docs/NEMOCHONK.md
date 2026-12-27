@@ -156,6 +156,13 @@ context, Vision and drafting choices. It respects explicit scheduling overrides.
 Quick measures short prompts even when the configured context is large. Its results
 do not predict throughput with a full context.
 
+With a host-staged peer pool on Pascal, Quick and Thorough can also try
+`NCX_PEER_CPU_FIRST=1` with the CPU wakeup and GPU overlap switches. During
+single-token decode this starts CPU misses before uploading the resident
+experts' descriptors. The CPU rows and GPU rows still meet at the same combine.
+The trial must run a layer that has both kinds of work. Explicit settings take
+precedence. Without a winner the original execution order stays in effect.
+
 On a 12-thread PC with six AVX2 workers and a host-staged pool on two Pascal
 cards, Thorough can also measure eight workers alongside the same CPU wakeup
 and GPU overlap settings. It checks the engine log for both worker counts and

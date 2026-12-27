@@ -32,6 +32,11 @@ from typing import Any, Callable
 from strata_control import engine_component, tune_knobs, tune_machine
 from strata_control.tune_session import RequestSet, RunResult, Session, StartFailed
 
+_UPLOAD_MARKERS = {
+    "NCX_PEER_CPU_FIRST": "[ncx] CPU misses submitted before resident peer-pool uploads",
+    "STRATA_SPLIT_BOUNCE": "strata serve: staged pageable split uploads in unused exchange buffers",
+}
+
 MIN_FREE_RAM_MIB = 3584            # 3.5 GiB left for the system at every start (6.5)
 EARLY_DROP = 0.05                  # a candidate this much slower than its own round's base is dropped after one round (run-to-run noise is 2-8%)
 STAGE_GAP_NOISY = 0.04             # an A/A gap above this: the machine is noisy (6.5)
@@ -421,6 +426,12 @@ class Tuner:
                     if not tune_ncx.worker_policy_matches(eng.facts, int(env[tune_ncx.WORKERS])):
                         raise StartFailed("UNSUPPORTED", "the Nano worker count or expert placement was not active")
                 res = eng.measure(spec)
+                # Neither upload path is guaranteed to have handled work at startup.
+                # Require the engine's first-use message before scoring its run.
+                if res.status == "PASS":
+                    for switch, marker in _UPLOAD_MARKERS.items():
+                        if env.get(switch) == "1" and marker not in eng.log_text():
+                            raise StartFailed("UNSUPPORTED", f"the engine did not use {switch}")
                 if points is not None and res.status == "PASS":
                     start_points = self.clock()
                     points(eng)

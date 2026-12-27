@@ -158,6 +158,8 @@ def parse_facts(text: str) -> dict[str, Any]:
             if values:
                 facts[key] = float(values[-1])
     # the engine's low-RAM resident mode (--resident-experts) says so in its log; "resident experts" alone is the GPU cache's own wording
+    if "pageable resident cache complement ready" in low:
+        facts["qwen_pageable"] = True
     facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
     facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
     facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))

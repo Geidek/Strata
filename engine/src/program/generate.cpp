@@ -1003,7 +1003,8 @@ struct SwapHome {
 };
 template <class Swap, class Locate>
 bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
-                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
+                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate,
+                          std::vector<const uint8_t*>* uploads = nullptr) {
     if (!src.complement_ready() || swaps.empty()) return true;
     struct Staged { int32_t layer, in, out; int64_t q; };
     std::vector<Staged> staged;
@@ -1037,6 +1038,26 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         kept.push_back(s);
     }
     if (!staged.empty()) {
+#if defined(_WIN32) && defined(STRATA_WITH_LOOP) && defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
+        // The outstanding D2H copies own [0, staged.size()). The unused tail
+        // is pinned too. Stage incoming pageable rows there while both cards
+        // return their victims. The next adapt round cannot start until the
+        // refill events have landed and apply_pending has cleared pending.
+        if (uploads && src.exchange_pinned() && !src.exchange_rotation()) {
+            int64_t q = (int64_t) staged.size();
+            for (size_t i = 0; i < kept.size() && q < src.exchange_capacity(); ++i) {
+                const Swap& s = kept[i];
+                const uint8_t* b = src.resident_blob(s.layer, s.in);
+                if (!b || src.pinned(s.layer, s.in)) continue;
+                uint8_t* bounce = src.exchange_buffer(q, s.layer);
+                if (!bounce) break;
+                if (uploads->empty()) uploads->resize(kept.size(), nullptr);
+                std::memcpy(bounce, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in));
+                (*uploads)[i] = bounce;
+                ++q;
+            }
+        }
+#endif
         for (const SwapHome& u : used) {
             const strata::core::OnDevice on(u.dev);
             if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
@@ -20813,7 +20834,19 @@ int main(int argc, char** argv) {
                 }
                 return {&xcache, adapt_stream, -1};
             };
-            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
+            std::vector<const uint8_t*> uploads;
+            bool stage_uploads = false;
+#if defined(_WIN32) && defined(STRATA_WITH_LOOP) && defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
+            const char* split_bounce = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_BOUNCE");
+            stage_uploads = split_bounce && std::atoi(split_bounce) == 1 && multi_gpu && stages.size() == 1 &&
+                            !elay.sk && serial_windows && !o.batch && !o.adapt_async && !aov && !peer.valid() &&
+                            !remote_opt && srcp == &src && !adapt_fence && pending.empty();
+#endif
+            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of, stage_uploads ? &uploads : nullptr)) return false;
+            if (!uploads.empty()) {
+                static std::once_flag log_bounce;
+                std::call_once(log_bounce, [] { std::fprintf(stderr, "strata serve: staged pageable split uploads in unused exchange buffers\n"); });
+            }
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
@@ -20884,7 +20917,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 } else {
-                    const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                    const uint8_t* b = !uploads.empty() && uploads[si] ? uploads[si] : srcp->blob_stable(s.layer, s.in);
                     if (dma_mode != 0 && slot >= 0 && b != nullptr) {
                         cp_dst.push_back(xcache.device_slot(slot));
                         cp_src.push_back(b);

@@ -362,11 +362,15 @@ def auto(a: argparse.Namespace) -> int:
             ctx.capabilities |= {"ncx_ram_keep"}
         if opts.mode == "thorough" and tune_ncx.has_switches(exe, *tune_ncx.WORKER_ENV):
             ctx.capabilities |= {"ncx_workers"}
+        if tune_ncx.has_switches(exe, tune_ncx.CPU_FIRST):
+            ctx.capabilities |= {"ncx_cpu_first"}
         opts.per_request = False
     elif (backend == "cuda" and ctx.gpu_count == 2 and concurrency == 1
           and str(cfg.get("parallel") or 1) == "1" and "--ple-gguf" in ctx.base_args
           and tune_ncx.has_switches(exe, "STRATA_SPLIT_COMMIT_ASYNC")):
         ctx.capabilities = frozenset({"split_commit"})
+        if opts.mode == "thorough" and tune_ncx.has_switches(exe, "STRATA_SPLIT_BOUNCE"):
+            ctx.capabilities |= {"split_bounce"}
     hw = _hw_hash(identity)
     digest = (identity.get("model") or {}).get("sha256_shard1")
     bad = presets.bad_signatures(hw_hash=hw, model_digest=digest, engine_sha=(identity.get("engine") or {}).get("sha256"))

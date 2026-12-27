@@ -300,6 +300,24 @@ strata serve: lend sizing: the prompt path borrows 1636 slots (ring 96 slots at 
                 self.assertEqual(result.settings["args"], expected)
                 self.assertEqual(result.answers["fields"], sorted(expected))
 
+    def test_pageable_split_uploads_require_a_supported_thorough_run(self):
+        from strata_control.tune_session import parse_facts
+
+        base = self._xl_split_ctx()
+        facts = parse_facts("FileExpertSource: pageable resident cache complement ready: resident 13.31 GiB")
+        ctx = replace(base, facts={**base.facts, "qwen_pageable": facts["qwen_pageable"]},
+                      capabilities=frozenset({"split_bounce"}))
+
+        def uploads(c, mode="thorough"):
+            return [p.args for p in tune_knobs.plan_arms(c, mode=mode)[0] if "STRATA_SPLIT_BOUNCE" in p.env]
+
+        self.assertEqual(uploads(ctx), [{"--layer-split": 16}])
+        self.assertFalse(uploads(ctx, "quick"))
+        for excluded in (replace(ctx, capabilities=frozenset()), replace(ctx, facts=base.facts),
+                         replace(ctx, fixed_env={"STRATA_SPLIT_BOUNCE": "0"}), replace(ctx, allow_placement=False),
+                         replace(ctx, base_args=[*ctx.base_args, "--adapt-async", "1"])):
+            self.assertFalse(uploads(excluded))
+
     def test_xl_split_refinement_uses_two_layer_rounding(self):
         ctx = self._xl_split_ctx()
 

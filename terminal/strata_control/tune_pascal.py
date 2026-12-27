@@ -27,6 +27,7 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
     if any(arg.partition("=")[0] in ("--batch", "--slots", "--parallel", "--split-device") for arg in ctx.base_args):
         return []
     arms = []
+    fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
     # The automatic planner may fill every expert of the first few layers on
     # CUDA0, leaving the other card with most of the cache misses. Compare
     # a cost-based boundary rounded to four layers, plus an intermediate
@@ -69,7 +70,15 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
                 arms.append(Arm(f"qwen_split_at_{target}_spec4", f"Run {target} layers on the first GPU and verify four tokens",
                                 "placement", {"--layer-split": target, "--spec": 4}, classes=("A", "B", "C"), backends=("cuda",)))
 
-    fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
+            # Measure the upload path at the same estimated cut as the
+            # plain placement trial. A manual copy policy takes precedence.
+            if (refine and mode == "thorough" and "split_bounce" in ctx.capabilities and facts.get("qwen_pageable")
+                    and not {"STRATA_SPLIT_BOUNCE", "STRATA_ADAPT_ASYNC", "STRATA_EXCHANGE_ROTATE"} & fixed
+                    and not any(a.partition("=")[0] in ("--adapt-async", "--pipeline-windows") for a in ctx.base_args)):
+                arms.append(Arm(f"qwen_split_at_{target}_bounce", f"Run {target} layers on the first GPU and stage expert uploads",
+                                "placement", {"--layer-split": target}, env={"STRATA_SPLIT_BOUNCE": "1"},
+                                classes=("A", "B", "C"), backends=("cuda",)))
+
     # The engine checks for presence of STRATA_COMMIT_SYNC, including an explicit "0".
     if facts.get("split_commit_supported") and not {SPLIT_COMMIT_ASYNC, "STRATA_COMMIT_SYNC"} & fixed:
         arms.append(Arm("qwen_split_commit_async", "Overlap decode commits across both GPUs", "exact",
