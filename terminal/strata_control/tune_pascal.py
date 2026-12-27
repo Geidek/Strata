@@ -14,7 +14,7 @@ SPLIT_COMMIT_ASYNC = "STRATA_SPLIT_COMMIT_ASYNC"
 
 
 def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
-    """Time one alternative layer boundary and the asynchronous commit independently."""
+    """Measure layer placement separately from asynchronous commits."""
     from strata_control.qwen4_family import is_qwen4_model_path
     from strata_control.tune_knobs import Arm, _current
 
@@ -29,16 +29,25 @@ def qwen_split_arms(ctx: Context, mode: str) -> list[Arm]:
     arms = []
     # The automatic planner may fill every expert of the first few layers on
     # CUDA0, leaving the other card with most of the cache misses. Compare
-    # one cost-based boundary, rounded to Qwen4's four-layer groups. This
-    # only proposes a trial. The actual timings decide whether to retain it.
+    # a cost-based boundary rounded to four layers, plus an intermediate
+    # boundary when there is room. A smaller move may keep prompt throughput
+    # while still allowing both GPUs to cache frequently used experts.
     costs = facts.get("qwen_ms_per_layer")
     if (costs and ctx.goal == "speed" and not ctx.work_profile and facts.get("resident_ram")
             and "--expert-profile" in ctx.base_args
             and not any(a.partition("=")[0] in ("--layer-split", "--split-skip-if-fits") for a in ctx.base_args)):
-        cut = 4 * round(10 * costs[1] / sum(costs))
-        if 12 <= cut <= 24 and 4 <= abs(cut - facts["qwen_cut"]) <= 8:
-            arms.append(Arm(f"qwen_split_at_{cut}", f"Run {cut} layers on the first GPU and {40 - cut} on the second",
-                            "placement", {"--layer-split": cut}, classes=("A", "B", "C"), backends=("cuda",)))
+        live = facts["qwen_cut"]
+        target = 4 * round(10 * costs[1] / sum(costs))
+        distance = abs(target - live)
+        if 12 <= target <= 24 and 4 <= distance <= 8:
+            cuts = [target]
+            if distance >= 6:
+                between = target + (4 if live > target else -4)
+                if 12 <= between <= 24:
+                    cuts.append(between)
+            for cut in cuts:
+                arms.append(Arm(f"qwen_split_at_{cut}", f"Run {cut} layers on the first GPU and {40 - cut} on the second",
+                                "placement", {"--layer-split": cut}, classes=("A", "B", "C"), backends=("cuda",)))
 
     fixed = {name.upper() for name in ctx.fixed_env} | set(os.environ)
     # The engine checks for presence of STRATA_COMMIT_SYNC, including an explicit "0".
