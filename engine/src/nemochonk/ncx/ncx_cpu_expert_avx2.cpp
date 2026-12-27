@@ -25,8 +25,8 @@ inline float sb_scale(const uint8_t* sb, int j) {
     return D * ((float)sb[2 + j] * (1.0f / 255.0f));
 }
 
-// R rows at once (x loaded once per group for all rows); the 16 (idx, sign) bytes of a 64-weight sub-block come in as
-// two u64 and are split with shifts instead of 16 byte loads
+// R rows share one x load per group. Constant byte offsets for the (index, sign)
+// pairs avoid copying each sub-block onto the stack and shifting it at runtime.
 template <int R>
 inline void rows_e8p_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, float* out) {
     __m256 acc[R];
@@ -34,19 +34,20 @@ inline void rows_e8p_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int n
     for (int s = 0; s < nsb; ++s) {
         const float* xs = x + s * 256;
         for (int j = 0; j < 4; ++j) {
-            uint64_t qw[R][2];
-            for (int r = 0; r < R; ++r) std::memcpy(qw[r], rowp0 + (size_t)r * rowb + (size_t)s * 70 + 6 + 16 * j, 16);
             __m256 b[R][2];
-            for (int u = 0; u < 8; ++u) {
+            // Spell out both FMA chains so MSVC can keep the partial sums in registers.
+            auto step = [&](int u) {
                 const __m256 xv = _mm256_loadu_ps(xs + 64 * j + 8 * u);
                 for (int r = 0; r < R; ++r) {
-                    const uint32_t pr = (uint32_t)(qw[r][u >> 2] >> (16 * (u & 3)));
-                    const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[pr & 0xFFu]),
-                                                   _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[(pr >> 8) & 0xFFu])));
+                    const uint8_t* pr = rowp0 + (size_t)r * rowb + (size_t)s * 70 + 6 + 16 * j + 2 * u;
+                    const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[pr[0]]),
+                                                   _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[pr[1]])));
                     if (u < 2) b[r][u] = _mm256_mul_ps(w, xv);
                     else b[r][u & 1] = _mm256_fmadd_ps(w, xv, b[r][u & 1]);
                 }
-            }
+            };
+            step(0); step(1); step(2); step(3);
+            step(4); step(5); step(6); step(7);
             for (int r = 0; r < R; ++r) {
                 const uint8_t* sb = rowp0 + (size_t)r * rowb + (size_t)s * 70;
                 acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_set1_ps(sb_scale(sb, j)), acc[r]);
@@ -66,7 +67,7 @@ inline void rows_s3_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int ns
         for (int r = 0; r < R; ++r) sbp[r] = rowp0 + (size_t)r * rowb + (size_t)s * 102;
         for (int j = 0; j < 4; ++j) {
             __m256 b[R][2];
-            for (int u = 0; u < 8; ++u) {
+            auto step = [&](int u) {
                 const int g = 8 * j + u;
                 const __m256 xv = _mm256_loadu_ps(xs + 8 * g);
                 for (int r = 0; r < R; ++r) {
@@ -77,7 +78,9 @@ inline void rows_s3_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int ns
                     if (u < 2) b[r][u] = _mm256_mul_ps(w, xv);
                     else b[r][u & 1] = _mm256_fmadd_ps(w, xv, b[r][u & 1]);
                 }
-            }
+            };
+            step(0); step(1); step(2); step(3);
+            step(4); step(5); step(6); step(7);
             for (int r = 0; r < R; ++r)
                 acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_set1_ps(sb_scale(sbp[r], j)), acc[r]);
         }

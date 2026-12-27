@@ -145,6 +145,7 @@ def parse_facts(text: str) -> dict[str, Any]:
     cuts = re.findall(r"strata serve: layer split: layers 0-(\d+) \(cuda0\), (\d+)-39 \(cuda1\), one hand-off per window", low)
     if cuts and int(cuts[-1][0]) + 1 == int(cuts[-1][1]):
         facts["qwen_cut"] = int(cuts[-1][1])
+        facts["qwen_pascal"] = "compute capability 6.1" in low
         if "layer split across 2 gpus: cuda0, then cuda1 (split auto)" in low and "compute capability 6.1" in low:
             costs = dict(re.findall(r"layer split auto: cuda([01]) [^\r\n]*?-> (\d+(?:\.\d+)?) ms per layer", low))
             if len(costs) == 2 and min(map(float, costs.values())) > 0:

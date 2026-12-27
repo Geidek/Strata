@@ -32,7 +32,8 @@ from typing import Any, Callable
 from strata_control import engine_component, tune_knobs, tune_machine
 from strata_control.tune_session import RequestSet, RunResult, Session, StartFailed
 
-_UPLOAD_MARKERS = {
+_FIRST_USE_MARKERS = {
+    "STRATA_PASCAL_GU128": "strata: Pascal DP4A gate/up with 128 threads on CUDA",
     "NCX_PEER_CPU_FIRST": "[ncx] CPU misses submitted before resident peer-pool uploads",
     "STRATA_SPLIT_BOUNCE": "strata serve: staged pageable split uploads in unused exchange buffers",
 }
@@ -426,10 +427,10 @@ class Tuner:
                     if not tune_ncx.worker_policy_matches(eng.facts, int(env[tune_ncx.WORKERS])):
                         raise StartFailed("UNSUPPORTED", "the Nano worker count or expert placement was not active")
                 res = eng.measure(spec)
-                # Neither upload path is guaranteed to have handled work at startup.
+                # Kernel and transfer selection may happen after startup.
                 # Require the engine's first-use message before scoring its run.
                 if res.status == "PASS":
-                    for switch, marker in _UPLOAD_MARKERS.items():
+                    for switch, marker in _FIRST_USE_MARKERS.items():
                         if env.get(switch) == "1" and marker not in eng.log_text():
                             raise StartFailed("UNSUPPORTED", f"the engine did not use {switch}")
                 if points is not None and res.status == "PASS":
