@@ -144,7 +144,10 @@ export class HarnessProcess {
     const done = new Promise(r => child.once('exit', r));
     if (process.platform === 'win32') {
       // /T takes the shells and PTYs the agent started; /PID is this child only.
-      taskkillTree(child.pid);
+      const result = taskkillTree(child.pid);
+      // A restricted Windows session can deny taskkill even for our own child.
+      // Use the handle from spawn in that case, never a PID read from disk.
+      if (result.status !== 0 && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     } else {
       child.kill('SIGTERM');
       setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs).unref();
