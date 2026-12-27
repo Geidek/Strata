@@ -80,12 +80,12 @@ class NanoTuning(TestCase):
         for key, marker in autotune._FIRST_USE_MARKERS.items():
             for present in (False, True):
                 clock = FakeClock()
-                session = UploadSession(model=lambda *args: 20, clock=clock, noise=0)
+                session = UploadSession(model=lambda *args: 20, clock=clock, noise=0, facts=parse_facts(LOG))
                 session.log = marker if present else "ready"
                 tuner = autotune.Tuner(session, self.ctx.base_args, {}, self.ctx, autotune.Options(),
                                        clock=clock, sleep=clock.sleep, system=session.system, quiet=lambda: None)
                 run = tuner._run(self.ctx.base_args, {key: "1"}, tuner._spec(), "uploads")
-                self.assertEqual(run.status, "PASS" if present else "UNSUPPORTED")
+                self.assertEqual(run.status, "PASS" if present else "UNSUPPORTED", (key, run.reason))
 
     @mock.patch.dict(os.environ, {}, clear=True)
     def test_staged_trials_require_active_policy_and_placement_consent(self):
@@ -119,6 +119,47 @@ class NanoTuning(TestCase):
         ctx.facts["ncx_cpu_caps"] = [12, 4]
         self.assertNotIn("ncx_spill2", plan())
         self.assertNotIn("ncx_rows", plan())
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_packet_early_and_history_require_real_staged_dispatch(self):
+        from pathlib import Path
+        ctx = self._worker_ctx()
+        ctx.capabilities |= {"ncx_router", "ncx_staging", "ncx_peer_trials"}
+
+        def trials(mode="thorough"):
+            return {p.arm.id: p for p in tune_knobs.plan_arms(ctx, mode=mode)[0]
+                    if set(p.env).intersection(tune_ncx.PEER_TRIALS)}
+
+        self.assertFalse(trials("quick"))
+        with tempfile.TemporaryDirectory() as root:
+            ctx.fixed_env = {"NCX_RAM_HISTORY_DIR": root}
+            f = Path(root) / "Strata" / "expert-history" / "routes-v1-123-0.bin"
+            f.parent.mkdir(parents=True)
+            f.write_bytes(bytes(28 * 512 * 2))
+            self.assertEqual(set(trials()), {"ncx_packet", "ncx_early"})
+            ctx.allow_placement = True
+            candidates = trials()
+            self.assertEqual(candidates["ncx_history"].arm.answer, "placement")
+            f.write_bytes(b"short")
+            self.assertNotIn("ncx_history", trials())
+        for trial in candidates.values():
+            env = trial.env
+            self.assertTrue(tune_ncx.scheduler_only({"env": env}))
+            self.assertTrue(tune_ncx.staged_trial(env))
+            key, = set(env).intersection(tune_ncx.PEER_TRIALS)
+            eng = mock.Mock()
+            eng.log_text.return_value = autotune._FIRST_USE_MARKERS[tune_ncx.ROUTER]
+            with self.assertRaises(autotune.StartFailed):
+                autotune.verify_dispatch(eng, env)
+            eng.log_text.return_value = autotune._FIRST_USE_MARKERS[key]
+            if key != tune_ncx.EARLY:
+                eng.log_text.return_value += autotune._FIRST_USE_MARKERS[tune_ncx.ROUTER]
+            autotune.verify_dispatch(eng, env)
+            ctx.fixed_env = {key: "0"}
+            self.assertFalse(trials())
+        ctx.fixed_env = {}
+        ctx.facts["ncx_staged_pool"] = False
+        self.assertFalse(trials())
 
     def test_recheck_rejects_failed_pin_and_missing_reader_path(self):
         from tests.tuning.stub_session import StubSession

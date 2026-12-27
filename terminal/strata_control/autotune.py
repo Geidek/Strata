@@ -33,6 +33,11 @@ from strata_control import engine_component, tune_knobs, tune_machine
 from strata_control.tune_session import RequestSet, RunResult, Session, StartFailed
 
 _FIRST_USE_MARKERS = {
+    "STRATA_PASCAL_DOWN512": "strata: Pascal DP4A fixed 512 down on CUDA",
+    "STRATA_PASCAL_VERIFY": "strata: Pascal verify fused row wait and hit combine",
+    "NCX_PEER_PACKET": "[ncx] staged peer packet: latent and ids",
+    "NCX_PEER_EARLY": "[ncx] staged expert submit before shared branch",
+    "NCX_PEER_HISTORY": "[ncx] peer history: applied",
     "STRATA_PASCAL_GU128": "strata: Pascal DP4A gate/up with 128 threads on CUDA",
     "NCX_PEER_ROUTER": "[ncx] staged router wait after mixer and shared expert",
     "NCX_PEER_CPU_FIRST": "[ncx] CPU misses submitted before resident peer-pool uploads",
@@ -433,10 +438,7 @@ class Tuner:
                 # Kernel and transfer selection may happen after startup.
                 # Require the engine's first-use message before scoring its run.
                 if res.status == "PASS":
-                    verify_nano_readers(eng, env)
-                    for switch, marker in _FIRST_USE_MARKERS.items():
-                        if env.get(switch) == "1" and marker not in eng.log_text():
-                            raise StartFailed("UNSUPPORTED", f"the engine did not use {switch}")
+                    verify_dispatch(eng, env)
                 if points is not None and res.status == "PASS":
                     start_points = self.clock()
                     points(eng)
@@ -1179,7 +1181,13 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)
 
-def verify_nano_readers(eng, env):
+def verify_dispatch(eng, env):
+    # The early CPU submission replaces the usual post-shared router wait.
+    for switch, marker in _FIRST_USE_MARKERS.items():
+        if switch == "NCX_PEER_ROUTER" and env.get("NCX_PEER_EARLY") == "1":
+            continue
+        if env.get(switch) == "1" and marker not in eng.log_text():
+            raise StartFailed("UNSUPPORTED", f"the engine did not use {switch}")
     if env.get("NCX_PP_READERS") == "6" and "[ncx] prefill readers: 6" not in eng.log_text():
         raise StartFailed("UNSUPPORTED", "six Nano prefill readers were not active")
 
@@ -1220,10 +1228,8 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
                 if staged and not tune_ncx.staged_policy_matches(eng.facts, e):
                     raise StartFailed("UNSUPPORTED", "the saved Nano scheduling policy was not active")
                 r = eng.measure(spec)
-                if staged and r.status == "PASS":
-                    verify_nano_readers(eng, e)
-                    if _FIRST_USE_MARKERS[tune_ncx.ROUTER] not in eng.log_text():
-                        raise StartFailed("UNSUPPORTED", "the Nano router schedule was not active")
+                if r.status == "PASS":
+                    verify_dispatch(eng, e)
         except StartFailed as ex:
             return RunResult(status=ex.status, reason=ex.reason)
         return r

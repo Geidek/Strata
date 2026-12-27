@@ -31,6 +31,9 @@ class SettingsRegister(unittest.TestCase):
         cls.entries = _register()
         cls.registered = {e["name"] for e in cls.entries}
 
+    def test_pascal_projection_switches(self):
+        self.assertTrue({"STRATA_PASCAL_DOWN512", "STRATA_PASCAL_GU128"} <= self.engine)
+
     def test_engine_reads_nothing_unregistered(self):
         missing = sorted(self.engine - self.registered)
         self.assertEqual(missing, [], "the engine reads settings that are not in terminal/data/settings-register.json "

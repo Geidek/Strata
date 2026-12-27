@@ -52,6 +52,8 @@ LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag, RuntimeConfig::value ...
 CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact|RuntimeConfig::value)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# A template can select one of two literal setting names at compile time.
+CHOICE_RE = re.compile(r'(\bgetenv\s*\(\s*)\w+\s*\?\s*"(STRATA_[A-Z0-9_]+)"\s*:\s*"(STRATA_[A-Z0-9_]+)"\s*\)')
 # q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
 SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
 # RuntimeConfig::resolve (runtime_config.hpp) reads settings through local lookup/flag/number/truthy lambdas
@@ -347,14 +349,16 @@ def scan_engine():
             matches = [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]
             if rel == "engine/include/strata/program/runtime_config.hpp":
                 matches.extend(RUNTIME_CFG_RE.finditer(l))
-            for m in matches:
-                fn, name = m.group(1), m.group(2)
+            calls = [(m.group(1), m.group(2), m.start()) for m in matches]
+            for m in CHOICE_RE.finditer(l):
+                calls.extend((m.group(1), name, m.start()) for name in m.groups()[1:])
+            for fn, name, column in calls:
                 if states is None:
                     states = _pp_states(lines)
                 if WRITE_FN_RE.search(fn):
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
-                kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
+                kind, dstate, dflt = _analyze(lines, i, name, fn, column)
                 backend = _backend_of(rel, states[i])[0]
                 # Shared generate.cpp wraps these getenv calls in numeric parsers.
                 # GreenPartition is a stub outside CUDA (green_ctx.hpp).

@@ -37,6 +37,19 @@ The tuner pairs it with the estimated split when placement changes are allowed
 and available. Otherwise it keeps the current split. It requires a first-use
 message before scoring the run. Explicit kernel settings take precedence.
 
+On a matching Windows CUDA build, Thorough also tests two alternatives
+against that four-warp candidate. Each uses the same layer split.
+
+- `STRATA_PASCAL_DOWN512=1` specializes the Q5_K and Q6_K down projections
+  for 512 inputs and 2048 outputs. It preserves the warp reduction order.
+- `STRATA_PASCAL_VERIFY=1` can combine the CPU row wait with the copy and
+  the GPU hit addition with the final sum in two- to four-token windows.
+  The tuner needs active drafting at depth one to three. It leaves the
+  configured draft depth and acceptance rule alone.
+
+These trials need a first-use message. A saved result is checked again
+on recheck, including on an engine that lacks one of these paths.
+
 ## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
 Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.
