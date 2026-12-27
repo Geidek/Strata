@@ -262,7 +262,8 @@ class Tuner:
                 or not all(ctx.facts.get(k) for k in ("ncx_pascal", "ncx_cpu", "ncx_staged_pool"))
                 or o.mode != "quick" or o.use != "chat" or o.goal != "speed" or o.confirm_pairs or o.concurrency != 1
                 or arm.answer != "exact" or arm.settings or not arm.env
-                or not set(arm.env) <= {"NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP"}
+                or not set(arm.env) & {"NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP"}
+                or not set(arm.env) <= {"NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP", "NCX_RAM_KEEP_GIB"}
                 or len(rows) < 2 or len(self.base_runs) != len(rows) + 1):
             return None
         bases = [b for b, _ in rows] + [end]
@@ -523,6 +524,8 @@ class Tuner:
         spare = (base1.min_avail_mib or 0) - o.min_free_ram_mib
         self.ctx.facts = {**base1.facts, "cache_ram_ok": spare >= 0,
                           "cache_headroom": min(8, max(4, 8 - int(spare // 1024)))}
+        if "ncx_ram_keep" in self.ctx.capabilities and base1.min_avail_mib is not None:
+            self.ctx.facts["ncx_free_margin_mib"] = spare
         if "split_commit" in self.ctx.capabilities:
             self.ctx.facts["split_commit_supported"] = True
         if base1.vram_used_mib is not None and self.total_vram is None:
@@ -605,6 +608,9 @@ class Tuner:
                 if metric(res, o.use):
                     self.speeds.append({"label": p.arm.label, "tok_s": round(float(metric(res, o.use)), 1)})
                 over = self._memory_overrun(res, base1)
+                if "NCX_RAM_KEEP_GIB" in p.env and (
+                        res.min_avail_mib is None or res.min_avail_mib < o.min_free_ram_mib):
+                    over = "the Nano expert cache left too little verified free RAM"
                 if "--layer-split" in p.args or any(k in p.env for k in tune_knobs.CACHE_ENV):
                     if res.min_avail_mib is None or res.min_avail_mib < o.min_free_ram_mib:
                         over = "could not verify enough free RAM for the expert cache"

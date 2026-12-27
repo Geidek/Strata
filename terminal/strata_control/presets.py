@@ -150,7 +150,8 @@ def memory_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     configured = cfg.get("env") or {}
     reserve_names = ("STRATA_RAM_KEEP_GIB", "STRATA_DYNAMIC_RAM_RESERVE", *tune_knobs.CACHE_ENV,
                      "STRATA_SPLIT_COMMIT_ASYNC", "STRATA_COMMIT_SYNC", "NCX_CPU_ATOMIC_WAIT",
-                     "NCX_PEER_OVERLAP", "NCX_POOL_OVERLAP", "NCX_PP_X16")
+                     "NCX_PEER_OVERLAP", "NCX_POOL_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB",
+                     "NCX_PAGEABLE_RAM_GIB", "NCX_RAM_TOTAL_GIB")
     env = {key: str(configured[key]) if key in configured else os.environ[key]
            for key in reserve_names if key in configured or key in os.environ}
     policy = {"args": flags, "env": env}
@@ -243,7 +244,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
         soft.append("the engine build changed")
     tuned_env = (preset.get("settings") or {}).get("env") or {}
     old_policy, new_policy = old.get("memory_policy") or {}, now.get("memory_policy") or {}
-    guarded = (*tune_knobs.CACHE_ENV, "STRATA_SPLIT_COMMIT_ASYNC", "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP", "NCX_PP_X16")
+    guarded = (*tune_knobs.CACHE_ENV, "STRATA_SPLIT_COMMIT_ASYNC", "NCX_CPU_ATOMIC_WAIT", "NCX_PEER_OVERLAP", "NCX_PP_X16", "NCX_RAM_KEEP_GIB")
     if (any(k in tuned_env for k in guarded) and old_policy != new_policy
             or "experts" in old_policy and old_policy.get("experts") != new_policy.get("experts")):
         hard.append("the expert cache or GPU layout changed")

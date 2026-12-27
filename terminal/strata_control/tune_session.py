@@ -129,6 +129,11 @@ def parse_facts(text: str) -> dict[str, Any]:
         facts["ncx_cpu"] = bool(re.search(r"\[ncx\] cpu experts: [1-9]\d* threads?\b", low))
         facts["ncx_staged_pool"] = "[ncx] experts: peer-pool (host-staged)" in low
         facts["ncx_pascal"] = "-> class pascal," in low
+        # The NCX CPU picture reader keeps 6 GiB back when the pageable tier
+        # fills. A pinned tier uses a different budget and must not be tuned here.
+        pageable = re.search(r"pinned ram 0\.00 gib \+ pageable ram ([0-9]+(?:\.[0-9]+)?) gib", low)
+        facts["ncx_pageable_vision"] = bool("[ncx] vision encoder on cpu:" in low
+                                            and pageable and float(pageable[1]) > 0)
     # Confirm the live boundary separately from the requested one. The auto
     # estimate precedes the final allocation and may have been revised.
     cuts = re.findall(r"strata serve: layer split: layers 0-(\d+) \(cuda0\), (\d+)-39 \(cuda1\), one hand-off per window", low)
